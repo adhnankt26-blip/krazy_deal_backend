@@ -1,0 +1,76 @@
+from rest_framework import serializers
+
+from apps.orders.models import Order, OrderItem
+
+
+class OrderItemSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = OrderItem
+        fields = [
+            "id",
+            "product_name_snapshot",
+            "variant_name_snapshot",
+            "sku_snapshot",
+            "hsn_snapshot",
+            "gst_rate_snapshot",
+            "unit_price",
+            "quantity",
+            "tax_amount",
+            "line_total",
+        ]
+
+
+class OrderSerializer(serializers.ModelSerializer):
+    items = OrderItemSerializer(many=True, read_only=True)
+    customer_email = serializers.EmailField(source="user.email", read_only=True)
+    customer_name = serializers.CharField(source="user.full_name", read_only=True)
+    shipment_info = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Order
+        fields = [
+            "id",
+            "order_number",
+            "customer_email",
+            "customer_name",
+            "status",
+            "payment_status",
+            "coupon_code_snapshot",
+            "subtotal",
+            "discount_total",
+            "cgst_total",
+            "sgst_total",
+            "igst_total",
+            "tax_total",
+            "shipping_fee",
+            "grand_total",
+            "shipping_address_snapshot",
+            "billing_address_snapshot",
+            "customer_note",
+            "cancellation_reason",
+            "shipment_info",
+            "items",
+            "created_at",
+            "updated_at",
+        ]
+
+    def get_shipment_info(self, obj):
+        shipment = getattr(obj, "shipment", None)
+        if not shipment:
+            return None
+        return {
+            "id": str(shipment.id),
+            "courier_name": shipment.courier_name,
+            "tracking_id": shipment.tracking_id,
+            "tracking_url": shipment.tracking_url,
+            "status": shipment.status,
+        }
+
+
+class CheckoutCreateOrderSerializer(serializers.Serializer):
+    shipping_address_id = serializers.UUIDField(required=False)
+    billing_address_id = serializers.UUIDField(required=False)
+    shipping_address = serializers.DictField(required=False)
+    billing_address = serializers.DictField(required=False)
+    customer_note = serializers.CharField(required=False, allow_blank=True, default="")
+    return_url = serializers.URLField(required=False, default="http://localhost:3000/account")

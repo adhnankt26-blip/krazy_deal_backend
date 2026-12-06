@@ -1,0 +1,119 @@
+from django.contrib.auth.password_validation import validate_password
+from django.db import transaction
+from rest_framework import serializers
+
+from apps.accounts.models import AuditLog, Role, User
+from apps.customers.models import CustomerProfile
+
+
+class UserSummarySerializer(serializers.ModelSerializer):
+    role = serializers.SerializerMethodField()
+    permissions = serializers.SerializerMethodField()
+
+    class Meta:
+        model = User
+        fields = [
+            "id",
+            "email",
+            "phone",
+            "full_name",
+            "user_type",
+            "is_email_verified",
+            "role",
+            "permissions",
+            "created_at",
+        ]
+        read_only_fields = ["id", "email", "user_type", "is_email_verified", "created_at"]
+
+    def get_role(self, obj):
+        if obj.user_type != User.UserType.ADMIN:
+            return None
+        profile = getattr(obj, "admin_profile", None)
+        if not profile:
+            return "super_admin" if obj.is_superuser else None
+        if profile.is_super_admin or obj.is_superuser:
+            return "super_admin"
+        return profile.role.slug if profile.role else None
+
+    def get_permissions(self, obj):
+        if obj.user_type != User.UserType.ADMIN:
+            return []
+        profile = getattr(obj, "admin_profile", None)
+        if obj.is_superuser or (profile and profile.is_super_admin):
+            return ["*"]
+        if profile and profile.role:
+            return profile.role.permissions or []
+        return []
+
+
+class RegisterSerializer(serializers.ModelSerializer):
+    password = serializers.CharField(write_only=True, min_length=8)
+
+    class Meta:
+        model = User
+        fields = ["email", "phone", "full_name", "password"]
+
+    def validate_password(self, value):
+        validate_password(value)
+        return value
+
+    def validate_phone(self, value):
+        if value == "":
+            return None
+        return value
+
+    @transaction.atomic
+    def create(self, validated_data):
+        password = validated_data.pop("password")
+        user = User.objects.create_user(
+            password=password,
+            user_type=User.UserType.CUSTOMER,
+            **validated_data,
+        )
+        CustomerProfile.objects.create(user=user)
+        return user
+
+
+class LoginSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+    password = serializers.CharField(write_only=True)
+    set_cookies = serializers.BooleanField(default=True, required=False)
+
+
+class PasswordResetRequestSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+
+
+class PasswordResetConfirmSerializer(serializers.Serializer):
+    uid = serializers.CharField()
+    token = serializers.CharField()
+    new_password = serializers.CharField(write_only=True, min_length=8)
+
+    def validate_new_password(self, value):
+        validate_password(value)
+        return value
+
+
+class RoleSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Role
+        fields = ["id", "name", "slug", "description", "permissions", "created_at", "updated_at"]
+        read_only_fields = ["id", "created_at", "updated_at"]
+
+
+class AuditLogSerializer(serializers.ModelSerializer):
+    actor_email = serializers.EmailField(source="actor.email", read_only=True, default=None)
+
+    class Meta:
+        model = AuditLog
+        fields = [
+            "id",
+            "actor",
+            "actor_email",
+            "action",
+            "target_model",
+            "target_id",
+            "changes",
+            "ip_address",
+            "created_at",
+        ]
