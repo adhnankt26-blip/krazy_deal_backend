@@ -1,4 +1,5 @@
 from django.db.models import Min
+from django.db.models.deletion import ProtectedError
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status, viewsets
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
@@ -122,11 +123,16 @@ class ProductReviewListCreateView(generics.ListCreateAPIView):
 
 
 class AdminProductViewSet(viewsets.ModelViewSet):
-    queryset = Product.objects.select_related("category").all().order_by("-created_at")
     serializer_class = AdminProductSerializer
     permission_classes = [require_admin_permission("products.manage")]
     search_fields = ["name", "slug", "brand", "hsn_code"]
     filterset_fields = ["status", "category", "is_featured"]
+
+    def get_queryset(self):
+        qs = Product.objects.select_related("category").all().order_by("-created_at")
+        if self.request.query_params.get("include_archived") != "true":
+            qs = qs.exclude(status=Product.Status.ARCHIVED)
+        return qs
 
     def perform_create(self, serializer):
         prod = serializer.save()
@@ -138,6 +144,28 @@ class AdminProductViewSet(viewsets.ModelViewSet):
             changes={"name": prod.name, "slug": prod.slug},
             request=self.request,
         )
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        try:
+            return super().destroy(request, *args, **kwargs)
+        except ProtectedError:
+            # Product has existing orders; archive it so order history & GST invoices remain intact
+            instance.status = Product.Status.ARCHIVED
+            instance.save(update_fields=["status", "updated_at"])
+            instance.variants.update(is_active=False)
+            log_audit_event(
+                actor=request.user,
+                action="product.archived",
+                target_model="Product",
+                target_id=str(instance.id),
+                changes={"name": instance.name, "reason": "referenced_by_orders"},
+                request=request,
+            )
+            return Response(
+                {"detail": "Product had existing orders and was archived."},
+                status=status.HTTP_200_OK,
+            )
 
 
 class AdminProductVariantViewSet(viewsets.ModelViewSet):

@@ -167,3 +167,39 @@ def test_admin_product_video_upload(tmp_path, settings):
     det = client.get(reverse("product-detail", args=[prod.slug]))
     assert len(det.data["videos"]) == 1
     assert det.data["videos"][0]["title"] == "Product Demo"
+
+
+@pytest.mark.django_db
+def test_admin_delete_product_with_orders_archives_cleanly():
+    from apps.orders.models import Order, OrderItem
+
+    admin = User.objects.create_superuser(
+        email="del_admin@krazydeal.in", password="Password!123", full_name="Del Admin"
+    )
+    cat = Category.objects.create(name="DelCat", slug="del-cat")
+    prod = Product.objects.create(
+        category=cat, name="Ordered Item", slug="ordered-item", status=Product.Status.ACTIVE
+    )
+    variant = ProductVariant.objects.create(
+        product=prod, sku="ORD-DEL-1", name="Std", selling_price=Decimal("500.00")
+    )
+    order = Order.objects.create(order_number="KD-DEL-1", user=admin, grand_total=Decimal("500.00"))
+    OrderItem.objects.create(
+        order=order,
+        variant=variant,
+        product_name_snapshot=prod.name,
+        variant_name_snapshot=variant.name,
+        sku_snapshot=variant.sku,
+        unit_price=Decimal("500.00"),
+        quantity=1,
+        line_total=Decimal("500.00"),
+    )
+
+    client = APIClient()
+    client.force_authenticate(user=admin)
+    del_res = client.delete(reverse("admin-products-detail", args=[prod.id]))
+    assert del_res.status_code == 200
+    prod.refresh_from_db()
+    assert prod.status == Product.Status.ARCHIVED
+    list_res = client.get(reverse("admin-products-list"))
+    assert all(p["id"] != str(prod.id) for p in list_res.data["results"])
