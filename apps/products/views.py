@@ -188,6 +188,7 @@ class AdminProductVariantViewSet(viewsets.ModelViewSet):
     queryset = ProductVariant.objects.select_related("product").all()
     serializer_class = AdminProductVariantSerializer
     permission_classes = [require_admin_permission("products.manage")]
+    filterset_fields = ["product"]
     search_fields = ["sku", "name", "product__name"]
 
     def perform_create(self, serializer):
