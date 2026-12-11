@@ -14,6 +14,7 @@ class Order(TimeStampedUUIDModel):
         PENDING = "pending", "Pending Payment"
         CONFIRMED = "confirmed", "Confirmed"
         PROCESSING = "processing", "Processing"
+        PACKED = "packed", "Packed"
         SHIPPED = "shipped", "Shipped"
         DELIVERED = "delivered", "Delivered"
         CANCELLED = "cancelled", "Cancelled"

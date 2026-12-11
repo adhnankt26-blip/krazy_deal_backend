@@ -6,6 +6,8 @@ from rest_framework.views import APIView
 from apps.accounts.models import User
 from apps.accounts.permissions import require_admin_permission
 from apps.accounts.services import log_audit_event
+from apps.customers.serializers import AddressSerializer
+from apps.orders.serializers import OrderSerializer
 
 
 class AdminCustomerSerializer(serializers.ModelSerializer):
@@ -21,6 +23,22 @@ class AdminCustomerListView(generics.ListAPIView):
 
     def get_queryset(self):
         return User.objects.filter(user_type=User.UserType.CUSTOMER).order_by("-created_at")
+
+
+class AdminCustomerDetailView(APIView):
+    permission_classes = [require_admin_permission("customers.view")]
+
+    def get(self, request, pk):
+        customer = get_object_or_404(User, pk=pk, user_type=User.UserType.CUSTOMER)
+        addresses = customer.addresses.all()
+        orders = customer.orders.select_related("shipment").prefetch_related("items").order_by("-created_at")
+        return Response(
+            {
+                "customer": AdminCustomerSerializer(customer).data,
+                "addresses": AddressSerializer(addresses, many=True).data,
+                "orders": OrderSerializer(orders, many=True).data,
+            }
+        )
 
 
 class AdminCustomerStatusView(APIView):

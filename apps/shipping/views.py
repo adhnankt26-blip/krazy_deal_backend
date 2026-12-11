@@ -1,3 +1,5 @@
+from django.conf import settings
+from django.core.mail import send_mail
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, serializers, status
@@ -53,6 +55,13 @@ class AdminCreateShipmentView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        existing_shipment = getattr(order, "shipment", None)
+        already_notified = bool(
+            existing_shipment
+            and existing_shipment.tracking_id == tracking_id
+            and existing_shipment.courier_name == courier_name
+        )
+
         now = timezone.now()
         shipment, _ = Shipment.objects.update_or_create(
             order=order,
@@ -73,14 +82,27 @@ class AdminCreateShipmentView(APIView):
         order.status = Order.OrderStatus.SHIPPED
         order.save(update_fields=["status", "updated_at"])
 
-        Notification.objects.create(
-            user=order.user,
-            channel=Notification.Channel.IN_APP,
-            event_type="order.shipped",
-            title="Order Shipped",
-            message=f"Order {order.order_number} shipped via {courier_name}. Tracking ID: {tracking_id}",
-            metadata={"order_number": order.order_number, "tracking_id": tracking_id},
-        )
+        if not already_notified:
+            Notification.objects.create(
+                user=order.user,
+                channel=Notification.Channel.IN_APP,
+                event_type="order.shipped",
+                title="Order Shipped",
+                message=f"Order {order.order_number} shipped via {courier_name}. Tracking ID: {tracking_id}",
+                metadata={"order_number": order.order_number, "tracking_id": tracking_id},
+            )
+            send_mail(
+                subject=f"KrazyDeal Order {order.order_number} Shipped",
+                message=(
+                    f"Hi {order.user.full_name},\n\n"
+                    f"Your order {order.order_number} has been shipped via {courier_name}.\n"
+                    f"Tracking ID: {tracking_id}\n"
+                    + (f"Track here: {tracking_url}\n" if tracking_url else "")
+                ),
+                from_email=getattr(settings, "DEFAULT_FROM_EMAIL", "noreply@krazydeal.in"),
+                recipient_list=[order.user.email],
+                fail_silently=True,
+            )
         log_audit_event(
             actor=request.user,
             action="shipment.created",

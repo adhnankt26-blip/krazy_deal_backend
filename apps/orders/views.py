@@ -1,3 +1,6 @@
+import csv
+
+from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
 from rest_framework.permissions import IsAuthenticated
@@ -9,7 +12,7 @@ from apps.accounts.services import log_audit_event
 from apps.customers.models import Address
 from apps.orders.models import Order
 from apps.orders.serializers import CheckoutCreateOrderSerializer, OrderSerializer
-from apps.orders.services import cancel_order, create_order_from_cart
+from apps.orders.services import cancel_order, create_order_from_cart, request_order_return
 from apps.payments.cashfree import CashfreeError
 from apps.payments.services import initiate_cashfree_payment
 
@@ -115,6 +118,16 @@ class CustomerOrderCancelView(APIView):
         return Response(OrderSerializer(updated).data)
 
 
+class CustomerOrderReturnView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, order_number):
+        order = get_object_or_404(Order, order_number=order_number, user=request.user)
+        reason = str(request.data.get("reason", "Return requested by customer")).strip()
+        updated = request_order_return(order=order, reason=reason, actor=request.user)
+        return Response(OrderSerializer(updated).data)
+
+
 class AdminOrderListView(generics.ListAPIView):
     serializer_class = OrderSerializer
     permission_classes = [require_admin_permission("orders.view")]
@@ -164,3 +177,59 @@ class AdminOrderStatusUpdateView(APIView):
             request=request,
         )
         return Response(OrderSerializer(order).data)
+
+
+class AdminOrderExportCSVView(APIView):
+    permission_classes = [require_admin_permission("orders.view")]
+
+    def get(self, request):
+        qs = Order.objects.select_related("user", "shipment").order_by("-created_at")
+        start_date = request.query_params.get("start_date")
+        end_date = request.query_params.get("end_date")
+        status_filter = request.query_params.get("status")
+        payment_filter = request.query_params.get("payment_status")
+        if start_date:
+            qs = qs.filter(created_at__date__gte=start_date)
+        if end_date:
+            qs = qs.filter(created_at__date__lte=end_date)
+        if status_filter:
+            qs = qs.filter(status=status_filter)
+        if payment_filter:
+            qs = qs.filter(payment_status=payment_filter)
+
+        response = HttpResponse(content_type="text/csv")
+        response["Content-Disposition"] = 'attachment; filename="krazydeal_orders.csv"'
+        writer = csv.writer(response)
+        writer.writerow([
+            "Order Number",
+            "Date",
+            "Customer Name",
+            "Customer Email",
+            "Order Status",
+            "Payment Status",
+            "Subtotal",
+            "Discount",
+            "Tax",
+            "Shipping",
+            "Grand Total",
+            "Courier",
+            "Tracking ID",
+        ])
+        for o in qs:
+            ship = getattr(o, "shipment", None)
+            writer.writerow([
+                o.order_number,
+                o.created_at.strftime("%Y-%m-%d %H:%M"),
+                o.user.full_name,
+                o.user.email,
+                o.status,
+                o.payment_status,
+                o.subtotal,
+                o.discount_total,
+                o.tax_total,
+                o.shipping_fee,
+                o.grand_total,
+                ship.courier_name if ship else "",
+                ship.tracking_id if ship else "",
+            ])
+        return response

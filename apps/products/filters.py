@@ -12,7 +12,14 @@ class ProductFilter(django_filters.FilterSet):
 
     class Meta:
         model = Product
-        fields = ["brand", "is_featured", "is_trending", "is_bestseller"]
+        fields = [
+            "brand",
+            "is_featured",
+            "is_trending",
+            "is_bestseller",
+            "is_landing_page",
+            "is_home_page",
+        ]
 
     def filter_category(self, queryset, name, value):
         return queryset.filter(

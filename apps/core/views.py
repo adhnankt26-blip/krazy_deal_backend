@@ -41,6 +41,8 @@ class PublicWebsiteSettingsView(APIView):
                     "default_shipping_fee": "49.00",
                     "free_shipping_threshold": "499.00",
                     "hero_banners": [],
+                    "return_policy": "7-day easy return & replacement on unused items in original packaging.",
+                    "social_links": {},
                     "seo_title": "KrazyDeal — Modern Online Shopping",
                     "seo_description": "Shop curated products with fast delivery and secure Cashfree checkout.",
                 }
@@ -57,6 +59,8 @@ class PublicWebsiteSettingsView(APIView):
                 "default_shipping_fee": str(settings_obj.default_shipping_fee),
                 "free_shipping_threshold": str(settings_obj.free_shipping_threshold),
                 "hero_banners": settings_obj.hero_banners,
+                "return_policy": settings_obj.return_policy,
+                "social_links": settings_obj.social_links,
                 "seo_title": settings_obj.seo_title,
                 "seo_description": settings_obj.seo_description,
             }

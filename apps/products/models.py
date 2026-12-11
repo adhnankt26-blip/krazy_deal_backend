@@ -36,6 +36,9 @@ class Product(TimeStampedUUIDModel):
     is_featured = models.BooleanField(default=False, db_index=True)
     is_trending = models.BooleanField(default=False, db_index=True)
     is_bestseller = models.BooleanField(default=False, db_index=True)
+    is_landing_page = models.BooleanField(default=False, db_index=True)
+    is_home_page = models.BooleanField(default=True, db_index=True)
+    specifications = models.JSONField(default=dict, blank=True)
     meta_title = models.CharField(max_length=160, blank=True)
     meta_description = models.TextField(blank=True)
 

@@ -71,6 +71,8 @@ class ProductListSerializer(serializers.ModelSerializer):
             "is_featured",
             "is_trending",
             "is_bestseller",
+            "is_landing_page",
+            "is_home_page",
             "average_rating",
             "review_count",
         ]
@@ -128,6 +130,7 @@ class ProductDetailSerializer(ProductListSerializer):
     class Meta(ProductListSerializer.Meta):
         fields = ProductListSerializer.Meta.fields + [
             "description",
+            "specifications",
             "hsn_code",
             "gst_rate",
             "images",
@@ -176,6 +179,9 @@ class AdminProductSerializer(serializers.ModelSerializer):
             "is_featured",
             "is_trending",
             "is_bestseller",
+            "is_landing_page",
+            "is_home_page",
+            "specifications",
             "meta_title",
             "meta_description",
             "created_at",

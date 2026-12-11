@@ -113,8 +113,9 @@ def test_admin_inventory_adjust_and_oversell_protection():
 @pytest.mark.django_db
 def test_admin_product_image_upload(tmp_path, settings):
     from io import BytesIO
-    from PIL import Image
+
     from django.core.files.uploadedfile import SimpleUploadedFile
+    from PIL import Image
 
     settings.MEDIA_ROOT = tmp_path
     admin = User.objects.create_superuser(

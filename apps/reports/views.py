@@ -2,7 +2,7 @@ import csv
 from decimal import Decimal
 
 from django.db.models import Count, F, Sum
-from django.db.models.functions import TruncDate
+from django.db.models.functions import TruncDate, TruncMonth
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework.response import Response
@@ -12,7 +12,7 @@ from apps.accounts.models import User
 from apps.accounts.permissions import require_admin_permission
 from apps.coupons.services import quantize_money
 from apps.inventory.models import Inventory
-from apps.orders.models import Order
+from apps.orders.models import Order, OrderItem
 from apps.products.models import Product
 
 
@@ -46,6 +46,44 @@ class AdminAnalyticsOverviewView(APIView):
             quantity_on_hand__lte=F("reserved_quantity") + F("low_stock_threshold")
         ).count()
 
+        monthly_sales = [
+            {
+                "month": row["month"].strftime("%Y-%m") if row["month"] else "",
+                "revenue": str(quantize_money(row["revenue"] or Decimal("0.00"))),
+                "orders": row["orders"],
+            }
+            for row in paid_orders.annotate(month=TruncMonth("created_at"))
+            .values("month")
+            .annotate(revenue=Sum("grand_total"), orders=Count("id"))
+            .order_by("-month")[:6]
+        ]
+
+        top_selling_products = [
+            {
+                "product_name": row["product_name_snapshot"],
+                "sku": row["sku_snapshot"],
+                "units_sold": row["units_sold"],
+                "revenue": str(quantize_money(row["revenue"] or Decimal("0.00"))),
+            }
+            for row in OrderItem.objects.filter(order__payment_status=Order.PaymentStatus.PAID)
+            .values("product_name_snapshot", "sku_snapshot")
+            .annotate(units_sold=Sum("quantity"), revenue=Sum("line_total"))
+            .order_by("-units_sold")[:5]
+        ]
+
+        recent_orders = [
+            {
+                "id": str(o.id),
+                "order_number": o.order_number,
+                "customer_name": o.user.full_name,
+                "status": o.status,
+                "payment_status": o.payment_status,
+                "grand_total": str(quantize_money(o.grand_total)),
+                "created_at": o.created_at.isoformat(),
+            }
+            for o in Order.objects.select_related("user").order_by("-created_at")[:5]
+        ]
+
         return Response(
             {
                 "total_sales": str(total_sales),
@@ -56,6 +94,9 @@ class AdminAnalyticsOverviewView(APIView):
                 "total_products": Product.objects.filter(status=Product.Status.ACTIVE).count(),
                 "low_stock_items": low_stock_count,
                 "daily_revenue": list(reversed(daily_revenue)),
+                "monthly_sales": list(reversed(monthly_sales)),
+                "top_selling_products": top_selling_products,
+                "recent_orders": recent_orders,
             }
         )
 

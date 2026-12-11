@@ -35,6 +35,11 @@ class WebsiteSettings(TimeStampedUUIDModel):
         max_digits=10, decimal_places=2, default=Decimal("499.00")
     )
     hero_banners = models.JSONField(default=list, blank=True)
+    return_policy = models.TextField(
+        blank=True,
+        default="7-day easy return & replacement on unused items in original packaging.",
+    )
+    social_links = models.JSONField(default=dict, blank=True)
     seo_title = models.CharField(max_length=160, blank=True)
     seo_description = models.TextField(blank=True)
     is_active = models.BooleanField(default=True, db_index=True)

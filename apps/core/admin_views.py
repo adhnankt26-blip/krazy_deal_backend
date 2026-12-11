@@ -23,6 +23,8 @@ class AdminWebsiteSettingsSerializer(serializers.ModelSerializer):
             "default_shipping_fee",
             "free_shipping_threshold",
             "hero_banners",
+            "return_policy",
+            "social_links",
             "seo_title",
             "seo_description",
             "updated_at",

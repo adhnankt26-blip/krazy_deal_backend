@@ -156,3 +156,36 @@ def cancel_order(*, order: Order, reason: str, actor) -> Order:
         metadata={"order_number": order.order_number},
     )
     return order
+
+
+@transaction.atomic
+def request_order_return(*, order: Order, reason: str, actor) -> Order:
+    """Mark a delivered order as returned and restore stock."""
+    order = Order.objects.select_for_update().get(pk=order.pk)
+    if order.status != Order.OrderStatus.DELIVERED:
+        raise ValidationError("Only delivered orders are eligible for return/replacement.")
+
+    items = list(order.items.values_list("variant_id", "quantity"))
+    for variant_id, qty in items:
+        adjust_stock(
+            variant_id=variant_id,
+            delta=qty,
+            reason=StockMovement.Reason.RETURN,
+            reference_id=order.order_number,
+            note=f"Return requested: {reason}",
+            actor=actor,
+        )
+
+    order.status = Order.OrderStatus.RETURNED
+    order.cancellation_reason = reason
+    order.save(update_fields=["status", "cancellation_reason", "updated_at"])
+
+    Notification.objects.create(
+        user=order.user,
+        channel=Notification.Channel.IN_APP,
+        event_type="order.returned",
+        title="Return Request Submitted",
+        message=f"Return request for Order {order.order_number} has been recorded.",
+        metadata={"order_number": order.order_number},
+    )
+    return order
