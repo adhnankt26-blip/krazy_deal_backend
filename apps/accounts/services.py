@@ -1,4 +1,6 @@
-from apps.accounts.models import AuditLog
+import os
+
+from apps.accounts.models import AuditLog, User
 
 
 def get_client_ip(request) -> str | None:
@@ -30,3 +32,28 @@ def log_audit_event(
         ip_address=get_client_ip(request),
         user_agent=user_agent,
     )
+
+
+def ensure_admin_from_env() -> str | None:
+    """Create or update an initial superuser from ADMIN_EMAIL / ADMIN_PASSWORD env vars."""
+    email = (os.environ.get("ADMIN_EMAIL") or os.environ.get("DJANGO_SUPERUSER_EMAIL") or "").strip()
+    password = os.environ.get("ADMIN_PASSWORD") or os.environ.get("DJANGO_SUPERUSER_PASSWORD") or ""
+    full_name = os.environ.get("ADMIN_NAME", "KrazyDeal Admin").strip() or "KrazyDeal Admin"
+
+    if not email or not password:
+        return None
+
+    user = User.objects.filter(email__iexact=email).first()
+    if user:
+        user.is_staff = True
+        user.is_superuser = True
+        user.is_active = True
+        user.user_type = User.UserType.ADMIN
+        user.failed_login_attempts = 0
+        user.locked_until = None
+        user.set_password(password)
+        user.save()
+        return f"Updated superuser: {email}"
+
+    User.objects.create_superuser(email=email, password=password, full_name=full_name)
+    return f"Created superuser: {email}"
