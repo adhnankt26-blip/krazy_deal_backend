@@ -54,10 +54,13 @@ class Product(TimeStampedUUIDModel):
 
 
 class ProductImage(TimeStampedUUIDModel):
-    """Multiple images per product with ordering and primary flag."""
+    """Multiple images per product with ordering, primary flag, and persistent DB storage."""
 
     product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name="images")
-    image = models.ImageField(upload_to="products/images/")
+    image = models.ImageField(upload_to="products/images/", blank=True, null=True)
+    image_url = models.URLField(blank=True)
+    image_data = models.BinaryField(null=True, blank=True)
+    content_type = models.CharField(max_length=100, blank=True)
     alt_text = models.CharField(max_length=255, blank=True)
     is_primary = models.BooleanField(default=False, db_index=True)
     sort_order = models.PositiveIntegerField(default=0)

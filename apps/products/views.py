@@ -1,5 +1,6 @@
 from django.db.models import Min
 from django.db.models.deletion import ProtectedError
+from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status, viewsets
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
@@ -74,6 +75,21 @@ class PublicProductDetailView(generics.RetrieveAPIView):
             .select_related("category")
             .prefetch_related("images", "videos", "variants__inventory", "reviews")
         )
+
+
+class ProductImageFileView(APIView):
+    """Serve persistent product image bytes stored in PostgreSQL."""
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request, pk):
+        img = get_object_or_404(ProductImage, pk=pk)
+        if not img.image_data:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        resp = HttpResponse(bytes(img.image_data), content_type=img.content_type or "image/jpeg")
+        resp["Cache-Control"] = "public, max-age=86400"
+        return resp
 
 
 class DeliveryCheckerView(APIView):

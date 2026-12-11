@@ -141,6 +141,10 @@ def test_admin_product_image_upload(tmp_path, settings):
     det = client.get(reverse("product-detail", args=[prod.slug]))
     assert len(det.data["images"]) == 1
     assert det.data["primary_image"] is not None
+    # Verify persistent DB-backed image endpoint returns 200 OK
+    img_id = det.data["images"][0]["id"]
+    file_res = client.get(reverse("product-image-file", args=[img_id]))
+    assert file_res.status_code == 200
 
 
 @pytest.mark.django_db

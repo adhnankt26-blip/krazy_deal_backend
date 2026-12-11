@@ -4,10 +4,26 @@ from rest_framework import serializers
 from apps.products.models import Product, ProductImage, ProductVariant, ProductVideo, Review
 
 
+def resolve_product_image_url(img: ProductImage, request=None) -> str | None:
+    if img.image_url:
+        return img.image_url
+    if img.image_data:
+        path = f"/api/v1/products/images/{img.id}/file/"
+        return request.build_absolute_uri(path) if request else path
+    if img.image:
+        return request.build_absolute_uri(img.image.url) if request else img.image.url
+    return None
+
+
 class ProductImageSerializer(serializers.ModelSerializer):
+    image = serializers.SerializerMethodField()
+
     class Meta:
         model = ProductImage
         fields = ["id", "image", "alt_text", "is_primary", "sort_order"]
+
+    def get_image(self, obj):
+        return resolve_product_image_url(obj, self.context.get("request"))
 
 
 class ProductVideoSerializer(serializers.ModelSerializer):
@@ -88,8 +104,7 @@ class ProductListSerializer(serializers.ModelSerializer):
         img = obj.images.filter(is_primary=True).first() or obj.images.first()
         if not img:
             return None
-        request = self.context.get("request")
-        return request.build_absolute_uri(img.image.url) if request else img.image.url
+        return resolve_product_image_url(img, self.context.get("request"))
 
     def _active_variants(self, obj):
         return [v for v in obj.variants.all() if v.is_active]
@@ -212,13 +227,32 @@ class AdminProductVariantSerializer(serializers.ModelSerializer):
 class AdminProductImageSerializer(serializers.ModelSerializer):
     class Meta:
         model = ProductImage
-        fields = ["id", "product", "image", "alt_text", "is_primary", "sort_order", "created_at"]
+        fields = ["id", "product", "image", "image_url", "alt_text", "is_primary", "sort_order", "created_at"]
         read_only_fields = ["id", "created_at"]
 
     def validate_image(self, value):
-        if value.size > 5 * 1024 * 1024:
+        if value and value.size > 5 * 1024 * 1024:
             raise serializers.ValidationError("Image size must be 5MB or less.")
         return value
+
+    def validate(self, attrs):
+        if not attrs.get("image") and not attrs.get("image_url"):
+            raise serializers.ValidationError("Provide either an image file or an image_url.")
+        return attrs
+
+    def create(self, validated_data):
+        uploaded = validated_data.get("image")
+        if uploaded is not None:
+            uploaded.seek(0)
+            validated_data["image_data"] = uploaded.read()
+            validated_data["content_type"] = getattr(uploaded, "content_type", "") or "image/jpeg"
+            uploaded.seek(0)
+        return super().create(validated_data)
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        data["image"] = resolve_product_image_url(instance, self.context.get("request"))
+        return data
 
 
 class AdminProductVideoSerializer(serializers.ModelSerializer):
