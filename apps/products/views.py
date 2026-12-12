@@ -4,7 +4,7 @@ from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status, viewsets
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
-from rest_framework.permissions import AllowAny, IsAuthenticatedOrReadOnly
+from rest_framework.permissions import AllowAny, IsAuthenticated, IsAuthenticatedOrReadOnly
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -136,6 +136,17 @@ class ProductReviewListCreateView(generics.ListCreateAPIView):
             variant__product=product,
         ).exists()
         serializer.save(user=self.request.user, product=product, is_verified_purchase=verified)
+
+
+class ProductReviewDetailView(generics.DestroyAPIView):
+    serializer_class = ReviewSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return Review.objects.filter(
+            product__slug=self.kwargs["slug"],
+            user=self.request.user,
+        )
 
 
 class AdminProductViewSet(viewsets.ModelViewSet):

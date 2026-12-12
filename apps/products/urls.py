@@ -3,6 +3,7 @@ from django.urls import path
 from apps.products.views import (
     DeliveryCheckerView,
     ProductImageFileView,
+    ProductReviewDetailView,
     ProductReviewListCreateView,
     ProductSuggestionsView,
     PublicProductDetailView,
@@ -16,4 +17,5 @@ urlpatterns = [
     path("<slug:slug>/", PublicProductDetailView.as_view(), name="product-detail"),
     path("<slug:slug>/check-delivery/", DeliveryCheckerView.as_view(), name="product-check-delivery"),
     path("<slug:slug>/reviews/", ProductReviewListCreateView.as_view(), name="product-reviews"),
+    path("<slug:slug>/reviews/<uuid:pk>/", ProductReviewDetailView.as_view(), name="product-review-detail"),
 ]
