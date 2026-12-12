@@ -96,3 +96,19 @@ class CheckoutCreateOrderSerializer(serializers.Serializer):
     delivery_type = serializers.ChoiceField(
         choices=["normal", "express"], required=False, default="normal"
     )
+
+
+class BuyNowPreviewSerializer(serializers.Serializer):
+    variant_id = serializers.UUIDField()
+    quantity = serializers.IntegerField(min_value=1, default=1)
+    coupon_code = serializers.CharField(required=False, allow_blank=True, default="")
+    shipping_state = serializers.CharField(required=False, allow_blank=True, default="")
+    delivery_type = serializers.ChoiceField(
+        choices=["normal", "express"], required=False, default="normal"
+    )
+
+
+class BuyNowCreateOrderSerializer(CheckoutCreateOrderSerializer):
+    variant_id = serializers.UUIDField()
+    quantity = serializers.IntegerField(min_value=1, default=1)
+    coupon_code = serializers.CharField(required=False, allow_blank=True, default="")

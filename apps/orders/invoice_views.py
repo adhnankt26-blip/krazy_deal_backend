@@ -74,9 +74,9 @@ def _render_invoice_html(payload: dict) -> str:
         f"<h1>Tax Invoice: {escape(payload['invoice_number'])}</h1>"
         f"<p><strong>Seller:</strong> {escape(payload['seller']['name'])} (GSTIN: {escape(payload['seller']['gstin'])})</p>"
         f"<p><strong>Order:</strong> {escape(payload['order_number'])}</p>"
-        f"<table><thead><tr><th>Item</th><th>HSN</th><th>Qty</th><th>Unit Price</th><th>GST</th><th>Tax</th><th>Total</th></tr></thead>"
+        f"<table><thead><tr><th>Item</th><th>HSN</th><th>Qty</th><th>Unit Price (Incl. GST)</th><th>GST %</th><th>Included Tax</th><th>Total</th></tr></thead>"
         f"<tbody>{rows}</tbody></table>"
-        f"<h3>Grand Total: ₹{payload['totals']['grand_total']}</h3>"
+        f"<h3>Grand Total (Inclusive of all taxes): ₹{payload['totals']['grand_total']}</h3>"
         f"</body></html>"
     )
 

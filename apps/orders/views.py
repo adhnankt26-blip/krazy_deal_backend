@@ -14,8 +14,19 @@ from apps.customers.models import Address
 from apps.inventory.services import commit_reserved_stock
 from apps.notifications.models import Notification
 from apps.orders.models import Order
-from apps.orders.serializers import CheckoutCreateOrderSerializer, OrderSerializer
-from apps.orders.services import cancel_order, create_order_from_cart, request_order_return
+from apps.orders.serializers import (
+    BuyNowCreateOrderSerializer,
+    BuyNowPreviewSerializer,
+    CheckoutCreateOrderSerializer,
+    OrderSerializer,
+)
+from apps.orders.services import (
+    cancel_order,
+    create_buy_now_order,
+    create_order_from_cart,
+    preview_buy_now,
+    request_order_return,
+)
 from apps.payments.cashfree import CashfreeError
 from apps.payments.services import initiate_cashfree_payment
 
@@ -73,6 +84,113 @@ class CheckoutCreateOrderView(APIView):
             shipping_address=shipping_snap,
             billing_address=billing_snap,
             customer_note=note,
+            delivery_type=delivery_type,
+        )
+
+        if payment_method == "cod":
+            order.status = Order.OrderStatus.CONFIRMED
+            order.save(update_fields=["status", "updated_at"])
+            items = list(order.items.values_list("variant_id", "quantity"))
+            commit_reserved_stock(items=items, reference_id=order.order_number, actor=request.user)
+            Notification.objects.create(
+                user=request.user,
+                channel=Notification.Channel.IN_APP,
+                event_type="order.cod_confirmed",
+                title="Order Confirmed (COD)",
+                message=f"Cash on Delivery order {order.order_number} confirmed.",
+                metadata={"order_number": order.order_number},
+            )
+            return Response(
+                {"order": OrderSerializer(order).data, "payment": {"method": "cod"}},
+                status=status.HTTP_201_CREATED,
+            )
+
+        payment_data = None
+        if data.get("initiate_payment", True):
+            try:
+                payment = initiate_cashfree_payment(
+                    order=order,
+                    return_url=data.get("return_url", "http://localhost:3000/account"),
+                )
+                payment_data = {
+                    "cashfree_order_id": payment.cashfree_order_id,
+                    "payment_session_id": payment.payment_session_id,
+                    "cashfree_env": (
+                        "production"
+                        if getattr(settings, "CASHFREE_ENV", "SANDBOX").upper() == "PRODUCTION"
+                        else "sandbox"
+                    ),
+                    "amount": str(payment.amount),
+                    "currency": payment.currency,
+                }
+            except CashfreeError as exc:
+                payment_data = {"error": str(exc)}
+
+        return Response(
+            {"order": OrderSerializer(order).data, "payment": payment_data},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class BuyNowPreviewView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        serializer = BuyNowPreviewSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        d = serializer.validated_data
+        result = preview_buy_now(
+            variant_id=d["variant_id"],
+            quantity=d["quantity"],
+            coupon_code=d.get("coupon_code", ""),
+            shipping_state=d.get("shipping_state", ""),
+            delivery_type=d.get("delivery_type", "normal"),
+        )
+        return Response(result)
+
+
+class BuyNowCreateOrderView(APIView):
+    permission_classes = [IsAuthenticated]
+    throttle_scope = "checkout"
+
+    def post(self, request):
+        serializer = BuyNowCreateOrderSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        if data.get("shipping_address_id"):
+            addr = get_object_or_404(Address, pk=data["shipping_address_id"], user=request.user)
+            shipping_snap = _address_to_snapshot(addr)
+        elif data.get("shipping_address"):
+            shipping_snap = data["shipping_address"]
+        else:
+            return Response(
+                {"detail": "Either shipping_address_id or shipping_address is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if data.get("billing_address_id"):
+            b_addr = get_object_or_404(Address, pk=data["billing_address_id"], user=request.user)
+            billing_snap = _address_to_snapshot(b_addr)
+        else:
+            billing_snap = data.get("billing_address") or shipping_snap
+
+        payment_method = data.get("payment_method", "cashfree")
+        delivery_type = data.get("delivery_type", "normal")
+        note = data.get("customer_note", "")
+        if delivery_type == "express":
+            note = f"{note} [Delivery: Express Priority Dispatch (24-48 hrs)]".strip()
+        if payment_method == "cod":
+            note = f"{note} [Payment: Cash on Delivery]".strip()
+
+        order = create_buy_now_order(
+            user=request.user,
+            variant_id=data["variant_id"],
+            quantity=data["quantity"],
+            shipping_address=shipping_snap,
+            billing_address=billing_snap,
+            customer_note=note,
+            coupon_code=data.get("coupon_code", ""),
             delivery_type=delivery_type,
         )
 

@@ -2,6 +2,7 @@ import base64
 import hashlib
 import hmac
 import json
+import time
 from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import patch
@@ -75,12 +76,12 @@ def test_cart_checkout_cashfree_webhook_and_stock_commit():
     assert add_res.status_code == 201
     assert add_res.data["summary"]["subtotal"] == "2000.00"
 
-    # Apply SAVE10 coupon -> subtotal 2000, discount 200, taxable 1800, 18% GST = 324, free shipping >= 499
+    # Apply SAVE10 coupon -> subtotal 2000, discount 200, GST-inclusive total = 1800, internal tax = 274.58
     coup_res = client.post(reverse("cart-apply-coupon"), {"code": "SAVE10"}, format="json")
     assert coup_res.status_code == 200
     assert coup_res.data["summary"]["discount_total"] == "200.00"
-    assert coup_res.data["summary"]["tax_total"] == "324.00"
-    assert coup_res.data["summary"]["grand_total"] == "2124.00"
+    assert coup_res.data["summary"]["tax_total"] == "274.58"
+    assert coup_res.data["summary"]["grand_total"] == "1800.00"
 
     # Checkout (mocking Cashfree HTTP call)
     with patch("apps.payments.cashfree.CashfreeClient.create_order") as mock_cf:
@@ -122,12 +123,13 @@ def test_cart_checkout_cashfree_webhook_and_stock_commit():
     assert bad_wh.status_code == 401
 
     # Valid webhook -> confirms order & commits stock
-    sig = _sign_cashfree_webhook("test_webhook_secret_123", "1700000000", raw_body)
+    now_ts = str(int(time.time()))
+    sig = _sign_cashfree_webhook("test_webhook_secret_123", now_ts, raw_body)
     ok_wh = anon_client.post(
         reverse("cashfree-webhook"),
         data=raw_body,
         content_type="application/json",
-        HTTP_X_WEBHOOK_TIMESTAMP="1700000000",
+        HTTP_X_WEBHOOK_TIMESTAMP=now_ts,
         HTTP_X_WEBHOOK_SIGNATURE=sig,
     )
     assert ok_wh.status_code == 200
@@ -137,7 +139,7 @@ def test_cart_checkout_cashfree_webhook_and_stock_commit():
         reverse("cashfree-webhook"),
         data=raw_body,
         content_type="application/json",
-        HTTP_X_WEBHOOK_TIMESTAMP="1700000000",
+        HTTP_X_WEBHOOK_TIMESTAMP=now_ts,
         HTTP_X_WEBHOOK_SIGNATURE=sig,
     )
     assert dup_wh.status_code == 200
@@ -158,3 +160,76 @@ def test_cart_checkout_cashfree_webhook_and_stock_commit():
     assert cancel_res.status_code == 200
     inv.refresh_from_db()
     assert inv.quantity_on_hand == 10
+
+
+@pytest.mark.django_db
+def test_buy_now_direct_checkout_preserves_cart_and_gst_inclusive():
+    user = User.objects.create_user(
+        email="buynow@krazydeal.in", password="Password!123", full_name="BuyNow User"
+    )
+    addr = Address.objects.create(
+        user=user,
+        full_name="BuyNow User",
+        phone="9876543210",
+        address_line_1="10 MG Road",
+        city="Bengaluru",
+        state="Karnataka",
+        pincode="560001",
+    )
+    cat = Category.objects.create(name="Watches", slug="watches")
+    cart_prod = Product.objects.create(
+        category=cat, name="Cart Watch", slug="cart-watch", gst_rate=Decimal("18.00"), status=Product.Status.ACTIVE
+    )
+    cart_var = ProductVariant.objects.create(
+        product=cart_prod, sku="CW-1", name="Standard", selling_price=Decimal("800.00")
+    )
+    Inventory.objects.create(variant=cart_var, quantity_on_hand=5)
+
+    buy_prod = Product.objects.create(
+        category=cat, name="Direct Watch", slug="direct-watch", gst_rate=Decimal("18.00"), status=Product.Status.ACTIVE
+    )
+    buy_var = ProductVariant.objects.create(
+        product=buy_prod, sku="DW-1", name="Standard", selling_price=Decimal("1250.00")
+    )
+    buy_inv = Inventory.objects.create(variant=buy_var, quantity_on_hand=5)
+
+    client = APIClient()
+    client.force_authenticate(user=user)
+
+    # User already has Cart Watch in their cart
+    assert client.post(reverse("cart-add-item"), {"variant_id": str(cart_var.id), "quantity": 1}, format="json").status_code == 201
+
+    # Preview Buy Now for Direct Watch (₹1,250 GST-inclusive, free shipping >= 499)
+    prev_res = client.post(
+        reverse("checkout-buy-now-preview"),
+        {"variant_id": str(buy_var.id), "quantity": 1},
+        format="json",
+    )
+    assert prev_res.status_code == 200
+    assert prev_res.data["summary"]["subtotal"] == "1250.00"
+    assert prev_res.data["summary"]["grand_total"] == "1250.00"
+
+    # Place Buy Now order (COD) -> creates order for Direct Watch ONLY and leaves Cart Watch in Cart
+    order_res = client.post(
+        reverse("checkout-buy-now-create-order"),
+        {
+            "variant_id": str(buy_var.id),
+            "quantity": 1,
+            "shipping_address_id": str(addr.id),
+            "payment_method": "cod",
+        },
+        format="json",
+    )
+    assert order_res.status_code == 201
+    assert order_res.data["order"]["grand_total"] == "1250.00"
+    assert len(order_res.data["order"]["items"]) == 1
+    assert order_res.data["order"]["items"][0]["sku_snapshot"] == "DW-1"
+
+    # Cart still contains Cart Watch untouched
+    cart_res = client.get(reverse("cart-detail"))
+    assert cart_res.status_code == 200
+    assert len(cart_res.data["items"]) == 1
+    assert cart_res.data["items"][0]["variant_id"] == str(cart_var.id)
+
+    buy_inv.refresh_from_db()
+    assert buy_inv.quantity_on_hand == 4
