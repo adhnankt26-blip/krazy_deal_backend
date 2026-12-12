@@ -215,15 +215,32 @@ class PasswordResetRequestView(APIView):
         if user:
             uid = urlsafe_base64_encode(force_bytes(user.pk))
             token = default_token_generator.make_token(user)
+            frontend_url = getattr(settings, "FRONTEND_URL", "https://krazy-deal-user.vercel.app").rstrip("/")
+            reset_url = f"{frontend_url}/forgot-password?uid={uid}&token={token}"
+            html_body = (
+                f"<div style='font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px;'>"
+                f"<h2 style='color:#2874f0;margin-top:0;'>KrazyDeal Password Reset</h2>"
+                f"<p>Hi {user.full_name},</p>"
+                f"<p>We received a request to reset your KrazyDeal account password. Click the button below to set a new password:</p>"
+                f"<p style='margin:24px 0;'><a href='{reset_url}' style='background:#2874f0;color:#ffffff;padding:12px 24px;border-radius:999px;text-decoration:none;font-weight:bold;display:inline-block;'>Reset Password</a></p>"
+                f"<p style='font-size:12px;color:#64748b;'>Or copy and open this link:<br/>{reset_url}</p>"
+                f"<p style='font-size:12px;color:#64748b;'>If you did not request this, you can safely ignore this email.</p>"
+                f"</div>"
+            )
             send_mail(
                 subject="KrazyDeal Password Reset",
-                message=f"Use uid={uid} and token={token} to reset your password.",
+                message=(
+                    f"Hi {user.full_name},\n\n"
+                    f"Click the link below to reset your KrazyDeal password:\n{reset_url}\n\n"
+                    f"If you did not request this, please ignore this email."
+                ),
                 from_email=getattr(settings, "DEFAULT_FROM_EMAIL", "noreply@krazydeal.in"),
                 recipient_list=[user.email],
+                html_message=html_body,
                 fail_silently=True,
             )
         return Response(
-            {"detail": "If an account with that email exists, a reset link has been sent."},
+            {"detail": "If an account with that email exists, a password reset link has been sent."},
             status=status.HTTP_200_OK,
         )
 

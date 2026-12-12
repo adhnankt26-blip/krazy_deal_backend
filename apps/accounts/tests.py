@@ -221,3 +221,23 @@ def test_registration_normalization_duplicates_validation_and_login():
     )
     assert weak_pw.status_code == 400
     assert "password" in weak_pw.data
+
+
+@pytest.mark.django_db
+def test_password_reset_request_sends_clickable_link(mailoutbox):
+    from django.core.cache import cache
+
+    cache.clear()
+    User.objects.create_user(
+        email="forgot@krazydeal.in", password="OldPassword!123", full_name="Forgot User"
+    )
+    client = APIClient()
+    res = client.post(
+        reverse("auth-password-reset"),
+        {"email": "forgot@krazydeal.in"},
+        format="json",
+    )
+    assert res.status_code == 200
+    assert len(mailoutbox) == 1
+    assert "/forgot-password?uid=" in mailoutbox[0].body
+    assert "&token=" in mailoutbox[0].body
