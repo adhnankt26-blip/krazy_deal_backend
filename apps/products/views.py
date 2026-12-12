@@ -1,3 +1,6 @@
+import json
+import urllib.request
+
 from django.db.models import Min
 from django.db.models.deletion import ProtectedError
 from django.http import HttpResponse
@@ -104,6 +107,33 @@ class DeliveryCheckerView(APIView):
                 {"serviceable": False, "detail": "Enter a valid 6-digit Indian pincode."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+        city = ""
+        state = ""
+        district = ""
+        try:
+            req = urllib.request.Request(
+                f"https://api.postalpincode.in/pincode/{pincode}",
+                headers={"User-Agent": "KrazyDeal/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            if isinstance(payload, list) and payload:
+                entry = payload[0]
+                if entry.get("Status") == "Error":
+                    return Response(
+                        {"serviceable": False, "detail": "Invalid or unserviceable Indian pincode."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                offices = entry.get("PostOffice") or []
+                if offices:
+                    po = offices[0]
+                    city = po.get("Block") if po.get("Block") not in (None, "", "NA") else po.get("District", "")
+                    district = po.get("District", "")
+                    state = po.get("State", "")
+        except Exception:
+            pass
+
         # Metro pincodes (11/40/56/60/70/50) get faster ETA
         metro_prefixes = ("11", "40", "56", "60", "70", "50")
         eta_days = "2-3 business days" if pincode.startswith(metro_prefixes) else "4-6 business days"
@@ -111,6 +141,9 @@ class DeliveryCheckerView(APIView):
             {
                 "serviceable": True,
                 "pincode": pincode,
+                "city": city,
+                "district": district,
+                "state": state,
                 "estimated_delivery": eta_days,
                 "cod_available": False,
             }
