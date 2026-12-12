@@ -8,6 +8,7 @@ class CustomerProfileSerializer(serializers.ModelSerializer):
     email = serializers.EmailField(source="user.email", read_only=True)
     full_name = serializers.CharField(source="user.full_name")
     phone = serializers.CharField(source="user.phone", allow_blank=True, allow_null=True, required=False)
+    avatar_url = serializers.SerializerMethodField()
 
     class Meta:
         model = CustomerProfile
@@ -20,8 +21,17 @@ class CustomerProfileSerializer(serializers.ModelSerializer):
             "gender",
             "newsletter_subscribed",
             "fcm_device_token",
+            "avatar_url",
         ]
-        read_only_fields = ["id", "email"]
+        read_only_fields = ["id", "email", "avatar_url"]
+
+    def get_avatar_url(self, obj) -> str | None:
+        if not obj.avatar_data:
+            return None
+        ts = int(obj.updated_at.timestamp()) if obj.updated_at else 0
+        path = f"/api/v1/customers/avatar/{obj.id}/?v={ts}"
+        request = self.context.get("request")
+        return request.build_absolute_uri(path) if request else path
 
     @transaction.atomic
     def update(self, instance, validated_data):

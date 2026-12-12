@@ -12,6 +12,7 @@ from apps.customers.models import CustomerProfile
 class UserSummarySerializer(serializers.ModelSerializer):
     role = serializers.SerializerMethodField()
     permissions = serializers.SerializerMethodField()
+    avatar_url = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -22,11 +23,21 @@ class UserSummarySerializer(serializers.ModelSerializer):
             "full_name",
             "user_type",
             "is_email_verified",
+            "avatar_url",
             "role",
             "permissions",
             "created_at",
         ]
-        read_only_fields = ["id", "email", "user_type", "is_email_verified", "created_at"]
+        read_only_fields = ["id", "email", "user_type", "is_email_verified", "avatar_url", "created_at"]
+
+    def get_avatar_url(self, obj) -> str | None:
+        profile = getattr(obj, "customer_profile", None)
+        if not profile or not profile.avatar_data:
+            return None
+        ts = int(profile.updated_at.timestamp()) if profile.updated_at else 0
+        path = f"/api/v1/customers/avatar/{profile.id}/?v={ts}"
+        request = self.context.get("request")
+        return request.build_absolute_uri(path) if request else path
 
     def get_role(self, obj):
         if obj.user_type != User.UserType.ADMIN:

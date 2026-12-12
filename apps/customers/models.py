@@ -14,6 +14,8 @@ class CustomerProfile(TimeStampedUUIDModel):
     gender = models.CharField(max_length=20, blank=True)
     newsletter_subscribed = models.BooleanField(default=False)
     fcm_device_token = models.CharField(max_length=255, blank=True)
+    avatar_data = models.BinaryField(null=True, blank=True)
+    avatar_content_type = models.CharField(max_length=100, blank=True, default="image/jpeg")
 
     def __str__(self):
         return f"Customer: {self.user.email}"
