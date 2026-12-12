@@ -1,5 +1,6 @@
 import csv
 
+from django.conf import settings
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
@@ -103,6 +104,11 @@ class CheckoutCreateOrderView(APIView):
                 payment_data = {
                     "cashfree_order_id": payment.cashfree_order_id,
                     "payment_session_id": payment.payment_session_id,
+                    "cashfree_env": (
+                        "production"
+                        if getattr(settings, "CASHFREE_ENV", "SANDBOX").upper() == "PRODUCTION"
+                        else "sandbox"
+                    ),
                     "amount": str(payment.amount),
                     "currency": payment.currency,
                 }

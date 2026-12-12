@@ -10,17 +10,37 @@ from rest_framework.views import APIView
 from apps.accounts.permissions import require_admin_permission
 from apps.accounts.services import log_audit_event
 from apps.payments.cashfree import CashfreeClient
-from apps.payments.models import Payment
+from apps.payments.models import Payment, Refund
 from apps.payments.services import (
     initiate_refund,
-    mark_payment_failed,
-    mark_payment_success,
+    process_cashfree_webhook,
+    sync_refund_status_with_cashfree,
     verify_payment_with_cashfree,
 )
 
 
+class RefundSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Refund
+        fields = [
+            "id",
+            "payment",
+            "order",
+            "cashfree_refund_id",
+            "amount",
+            "reason",
+            "status",
+            "processed_at",
+            "verified_at",
+            "created_at",
+        ]
+
+
 class PaymentSerializer(serializers.ModelSerializer):
     order_number = serializers.CharField(source="order.order_number", read_only=True)
+    customer_email = serializers.EmailField(source="order.user.email", read_only=True)
+    customer_name = serializers.CharField(source="order.user.full_name", read_only=True)
+    refunds = RefundSerializer(many=True, read_only=True)
 
     class Meta:
         model = Payment
@@ -28,14 +48,20 @@ class PaymentSerializer(serializers.ModelSerializer):
             "id",
             "order",
             "order_number",
+            "customer",
+            "customer_email",
+            "customer_name",
             "cashfree_order_id",
             "cashfree_payment_id",
+            "transaction_reference",
             "amount",
             "currency",
             "status",
             "payment_method",
             "verified_at",
             "created_at",
+            "updated_at",
+            "refunds",
         ]
 
 
@@ -43,11 +69,17 @@ class CashfreeVerifyView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        cf_order_id = request.data.get("cashfree_order_id", "").strip()
+        cf_order_id = str(request.data.get("cashfree_order_id", "")).strip()
         if not cf_order_id:
             return Response(
                 {"detail": "cashfree_order_id is required."}, status=status.HTTP_400_BAD_REQUEST
             )
+        payment = Payment.objects.select_related("order").filter(cashfree_order_id=cf_order_id).first()
+        if not payment:
+            return Response({"detail": "Payment record not found."}, status=status.HTTP_404_NOT_FOUND)
+        if not request.user.is_staff and payment.order.user_id != request.user.id:
+            return Response({"detail": "Not authorized to verify this payment."}, status=status.HTTP_403_FORBIDDEN)
+
         payment = verify_payment_with_cashfree(cashfree_order_id=cf_order_id)
         return Response(PaymentSerializer(payment).data)
 
@@ -67,47 +99,67 @@ class CashfreeWebhookView(APIView):
         if not cf_client.verify_webhook_signature(
             timestamp=timestamp, raw_body=raw_body, signature=signature
         ):
-            return Response({"detail": "Invalid webhook signature."}, status=status.HTTP_401_UNAUTHORIZED)
+            return Response(
+                {"detail": "Invalid webhook signature."}, status=status.HTTP_401_UNAUTHORIZED
+            )
 
         try:
             payload = json.loads(raw_body.decode("utf-8"))
         except Exception:
             return Response({"detail": "Invalid JSON."}, status=status.HTTP_400_BAD_REQUEST)
 
-        data = payload.get("data", {})
-        order_info = data.get("order", {})
-        payment_info = data.get("payment", {})
-
-        cf_order_id = order_info.get("order_id")
-        if not cf_order_id:
-            return Response({"detail": "Missing order_id."}, status=status.HTTP_400_BAD_REQUEST)
-
-        payment = Payment.objects.filter(cashfree_order_id=cf_order_id).first()
-        if not payment:
+        result = process_cashfree_webhook(payload=payload, raw_body=raw_body)
+        if result == "not_found":
             return Response({"detail": "Payment not found."}, status=status.HTTP_404_NOT_FOUND)
-
-        event_type = payload.get("type", "")
-        pay_status = payment_info.get("payment_status", "")
-
-        if event_type == "PAYMENT_SUCCESS_WEBHOOK" or pay_status == "SUCCESS":
-            mark_payment_success(
-                payment=payment,
-                cf_payment_id=str(payment_info.get("cf_payment_id", "")),
-                payment_method=str(payment_info.get("payment_group", "")),
-                raw_payload=payload,
-            )
-        elif event_type in ("PAYMENT_FAILED_WEBHOOK", "PAYMENT_USER_DROPPED_WEBHOOK") or pay_status == "FAILED":
-            mark_payment_failed(payment=payment, raw_payload=payload)
-
-        return Response({"status": "processed"}, status=status.HTTP_200_OK)
+        return Response({"status": result}, status=status.HTTP_200_OK)
 
 
 class AdminPaymentListView(generics.ListAPIView):
-    queryset = Payment.objects.select_related("order").all().order_by("-created_at")
     serializer_class = PaymentSerializer
     permission_classes = [require_admin_permission("payments.view")]
     filterset_fields = ["status"]
-    search_fields = ["cashfree_order_id", "cashfree_payment_id", "order__order_number"]
+    search_fields = [
+        "cashfree_order_id",
+        "cashfree_payment_id",
+        "transaction_reference",
+        "order__order_number",
+        "order__user__email",
+        "order__user__full_name",
+    ]
+
+    def get_queryset(self):
+        qs = (
+            Payment.objects.select_related("order__user")
+            .prefetch_related("refunds")
+            .all()
+            .order_by("-created_at")
+        )
+        start_date = self.request.query_params.get("start_date")
+        end_date = self.request.query_params.get("end_date")
+        if start_date:
+            qs = qs.filter(created_at__date__gte=start_date)
+        if end_date:
+            qs = qs.filter(created_at__date__lte=end_date)
+        return qs
+
+
+class AdminPaymentVerifyView(APIView):
+    """Admin server-side verification against Cashfree API (never manual mark-as-paid)."""
+
+    permission_classes = [require_admin_permission("payments.view")]
+
+    def post(self, request, pk):
+        payment = get_object_or_404(Payment, pk=pk)
+        verified = verify_payment_with_cashfree(cashfree_order_id=payment.cashfree_order_id)
+        log_audit_event(
+            actor=request.user,
+            action="payment.verified",
+            target_model="Payment",
+            target_id=str(payment.id),
+            changes={"status": verified.status, "cashfree_order_id": verified.cashfree_order_id},
+            request=request,
+        )
+        return Response(PaymentSerializer(verified).data)
 
 
 class AdminRefundView(APIView):
@@ -116,8 +168,8 @@ class AdminRefundView(APIView):
     def post(self, request, pk):
         payment = get_object_or_404(Payment, pk=pk)
         amount = Decimal(str(request.data.get("amount", payment.amount)))
-        reason = str(request.data.get("reason", "Admin refund")).strip()
-        refund = initiate_refund(payment=payment, amount=amount, reason=reason)
+        reason = str(request.data.get("reason", "Admin refund")).strip() or "Admin refund"
+        refund = initiate_refund(payment=payment, amount=amount, reason=reason, actor=request.user)
         log_audit_event(
             actor=request.user,
             action="payment.refund_initiated",
@@ -126,12 +178,13 @@ class AdminRefundView(APIView):
             changes={"refund_id": refund.cashfree_refund_id, "amount": str(amount)},
             request=request,
         )
-        return Response(
-            {
-                "id": str(refund.id),
-                "cashfree_refund_id": refund.cashfree_refund_id,
-                "amount": str(refund.amount),
-                "status": refund.status,
-            },
-            status=status.HTTP_201_CREATED,
-        )
+        return Response(RefundSerializer(refund).data, status=status.HTTP_201_CREATED)
+
+
+class AdminRefundVerifyView(APIView):
+    permission_classes = [require_admin_permission("payments.view")]
+
+    def post(self, request, pk):
+        refund = get_object_or_404(Refund.objects.select_related("payment"), pk=pk)
+        updated = sync_refund_status_with_cashfree(refund=refund)
+        return Response(RefundSerializer(updated).data)

@@ -25,6 +25,7 @@ class OrderSerializer(serializers.ModelSerializer):
     customer_email = serializers.EmailField(source="user.email", read_only=True)
     customer_name = serializers.CharField(source="user.full_name", read_only=True)
     shipment_info = serializers.SerializerMethodField()
+    refunds = serializers.SerializerMethodField()
 
     class Meta:
         model = Order
@@ -49,9 +50,24 @@ class OrderSerializer(serializers.ModelSerializer):
             "customer_note",
             "cancellation_reason",
             "shipment_info",
+            "refunds",
             "items",
             "created_at",
             "updated_at",
+        ]
+
+    def get_refunds(self, obj):
+        return [
+            {
+                "id": str(r.id),
+                "cashfree_refund_id": r.cashfree_refund_id,
+                "amount": str(r.amount),
+                "reason": r.reason,
+                "status": r.status,
+                "processed_at": r.processed_at,
+                "created_at": r.created_at,
+            }
+            for r in obj.refunds.all()
         ]
 
     def get_shipment_info(self, obj):

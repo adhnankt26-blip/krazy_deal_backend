@@ -1,7 +1,9 @@
+import hashlib
 import uuid
 from decimal import Decimal
 
 from django.db import transaction
+from django.db.models import Sum
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
@@ -10,16 +12,21 @@ from apps.inventory.services import commit_reserved_stock, release_reserved_stoc
 from apps.notifications.models import Notification
 from apps.orders.models import Order
 from apps.payments.cashfree import CashfreeClient
-from apps.payments.models import Payment, Refund
+from apps.payments.models import Payment, Refund, WebhookEvent
 
 
 @transaction.atomic
-def initiate_cashfree_payment(*, order: Order, return_url: str, client: CashfreeClient | None = None) -> Payment:
+def initiate_cashfree_payment(
+    *, order: Order, return_url: str, client: CashfreeClient | None = None
+) -> Payment:
     """Create a Payment record and Cashfree payment session for an Order."""
+    if Payment.objects.filter(order=order, status=Payment.Status.SUCCESS).exists():
+        raise ValidationError("Order has already been paid.")
+
     existing = Payment.objects.filter(
         order=order, status__in=[Payment.Status.INITIATED, Payment.Status.PENDING]
     ).first()
-    if existing:
+    if existing and existing.payment_session_id:
         return existing
 
     cf_client = client or CashfreeClient()
@@ -38,10 +45,12 @@ def initiate_cashfree_payment(*, order: Order, return_url: str, client: Cashfree
 
     return Payment.objects.create(
         order=order,
+        customer=order.user,
         cashfree_order_id=cf_response.get("order_id", cf_order_id),
         payment_session_id=cf_response.get("payment_session_id", ""),
         idempotency_key=idempotency_key,
         amount=order.grand_total,
+        currency="INR",
         status=Payment.Status.PENDING,
     )
 
@@ -52,17 +61,20 @@ def mark_payment_success(
     payment: Payment,
     cf_payment_id: str,
     payment_method: str = "",
+    transaction_reference: str = "",
     raw_payload: dict | None = None,
 ) -> Payment:
     """Idempotently mark payment as SUCCESS, confirm order, and commit reserved stock."""
     payment = Payment.objects.select_for_update().select_related("order").get(pk=payment.pk)
-    if payment.status == Payment.Status.SUCCESS:
+    if payment.status in (Payment.Status.SUCCESS, Payment.Status.REFUNDED):
         return payment
 
     payment.status = Payment.Status.SUCCESS
     payment.cashfree_payment_id = cf_payment_id or payment.cashfree_payment_id
     if payment_method:
         payment.payment_method = payment_method
+    if transaction_reference:
+        payment.transaction_reference = transaction_reference[:120]
     if raw_payload:
         payment.raw_webhook_payload = raw_payload
     payment.verified_at = timezone.now()
@@ -93,7 +105,7 @@ def mark_payment_success(
 def mark_payment_failed(*, payment: Payment, raw_payload: dict | None = None) -> Payment:
     """Idempotently mark payment as FAILED and release reserved stock."""
     payment = Payment.objects.select_for_update().select_related("order").get(pk=payment.pk)
-    if payment.status in (Payment.Status.SUCCESS, Payment.Status.FAILED):
+    if payment.status in (Payment.Status.SUCCESS, Payment.Status.FAILED, Payment.Status.REFUNDED):
         return payment
 
     payment.status = Payment.Status.FAILED
@@ -126,53 +138,244 @@ def verify_payment_with_cashfree(
     if not payment:
         raise ValidationError("Payment record not found.")
 
+    if payment.status in (Payment.Status.SUCCESS, Payment.Status.REFUNDED):
+        return payment
+
     cf_client = client or CashfreeClient()
     cf_payments = cf_client.fetch_order_payments(cashfree_order_id)
 
     for p in cf_payments:
         if p.get("payment_status") == "SUCCESS":
+            cf_amount = p.get("payment_amount") or p.get("order_amount")
+            cf_currency = str(p.get("payment_currency") or payment.currency).upper()
+            if cf_amount is not None and Decimal(str(cf_amount)) != payment.amount:
+                raise ValidationError("Payment amount mismatch detected during verification.")
+            if cf_currency != payment.currency:
+                raise ValidationError("Payment currency mismatch detected during verification.")
+
             return mark_payment_success(
                 payment=payment,
                 cf_payment_id=str(p.get("cf_payment_id", "")),
                 payment_method=str(p.get("payment_group", "")),
+                transaction_reference=str(p.get("bank_reference", "") or ""),
                 raw_payload=p,
             )
 
-    if any(p.get("payment_status") == "FAILED" for p in cf_payments):
-        return mark_payment_failed(payment=payment, raw_payload=cf_payments[0])
+    if any(p.get("payment_status") in ("FAILED", "USER_DROPPED") for p in cf_payments):
+        failed_payload = next(
+            p for p in cf_payments if p.get("payment_status") in ("FAILED", "USER_DROPPED")
+        )
+        return mark_payment_failed(payment=payment, raw_payload=failed_payload)
 
     return payment
 
 
 @transaction.atomic
 def initiate_refund(
-    *, payment: Payment, amount: Decimal, reason: str, client: CashfreeClient | None = None
+    *,
+    payment: Payment,
+    amount: Decimal,
+    reason: str,
+    actor=None,
+    client: CashfreeClient | None = None,
 ) -> Refund:
+    payment = Payment.objects.select_for_update().select_related("order").get(pk=payment.pk)
     if payment.status != Payment.Status.SUCCESS:
         raise ValidationError("Only successful payments can be refunded.")
     if amount <= Decimal("0.00") or amount > payment.amount:
         raise ValidationError("Invalid refund amount.")
 
+    existing_pending = Refund.objects.filter(
+        payment=payment,
+        status__in=[Refund.Status.INITIATED, Refund.Status.PENDING],
+    ).exists()
+    if existing_pending:
+        raise ValidationError("A refund is already in progress for this payment.")
+
+    already_refunded = (
+        Refund.objects.filter(
+            payment=payment,
+            status__in=[Refund.Status.INITIATED, Refund.Status.PENDING, Refund.Status.SUCCESS],
+        ).aggregate(total=Sum("amount"))["total"]
+        or Decimal("0.00")
+    )
+    if already_refunded + amount > payment.amount:
+        remaining = payment.amount - already_refunded
+        raise ValidationError(
+            f"Refund exceeds remaining refundable balance (₹{remaining})."
+        )
+
     refund_id = f"ref_{uuid.uuid4().hex[:12]}"
     cf_client = client or CashfreeClient()
-    cf_client.create_refund(
+    cf_resp = cf_client.create_refund(
         cashfree_order_id=payment.cashfree_order_id,
         refund_id=refund_id,
         refund_amount=amount,
         refund_note=reason,
     )
 
+    cf_status = str(cf_resp.get("refund_status", "PENDING")).upper()
+    refund_status = (
+        Refund.Status.SUCCESS
+        if cf_status == "SUCCESS"
+        else Refund.Status.FAILED
+        if cf_status in ("FAILED", "CANCELLED")
+        else Refund.Status.PENDING
+    )
+
     refund = Refund.objects.create(
         payment=payment,
         order=payment.order,
+        initiated_by=actor,
         cashfree_refund_id=refund_id,
         amount=amount,
         reason=reason,
-        status=Refund.Status.INITIATED,
+        status=refund_status,
+        raw_response=cf_resp,
+        processed_at=timezone.now() if refund_status == Refund.Status.SUCCESS else None,
+        verified_at=timezone.now(),
     )
-    if amount == payment.amount:
+
+    if already_refunded + amount >= payment.amount:
         payment.status = Payment.Status.REFUNDED
         payment.save(update_fields=["status", "updated_at"])
         payment.order.payment_status = Order.PaymentStatus.REFUNDED
         payment.order.save(update_fields=["payment_status", "updated_at"])
+
     return refund
+
+
+def sync_refund_status_with_cashfree(
+    *, refund: Refund, client: CashfreeClient | None = None
+) -> Refund:
+    """Verify refund status from Cashfree server API and update PostgreSQL."""
+    cf_client = client or CashfreeClient()
+    cf_resp = cf_client.fetch_refund(
+        cashfree_order_id=refund.payment.cashfree_order_id,
+        refund_id=refund.cashfree_refund_id,
+    )
+    cf_status = str(cf_resp.get("refund_status", "")).upper()
+    if cf_status == "SUCCESS":
+        refund.status = Refund.Status.SUCCESS
+        refund.processed_at = refund.processed_at or timezone.now()
+    elif cf_status in ("FAILED", "CANCELLED"):
+        refund.status = Refund.Status.FAILED
+    else:
+        refund.status = Refund.Status.PENDING
+    refund.raw_response = cf_resp
+    refund.verified_at = timezone.now()
+    refund.save(update_fields=["status", "raw_response", "processed_at", "verified_at", "updated_at"])
+    return refund
+
+
+@transaction.atomic
+def process_cashfree_webhook(*, payload: dict, raw_body: bytes) -> str:
+    """Idempotently process a verified Cashfree webhook event."""
+    data = payload.get("data", {})
+    event_type = str(payload.get("type", ""))
+    order_info = data.get("order", {})
+    payment_info = data.get("payment", {})
+    refund_info = data.get("refund", {})
+
+    cf_order_id = str(
+        order_info.get("order_id") or refund_info.get("order_id") or ""
+    ).strip()
+
+    explicit_event_id = str(payload.get("event_id") or data.get("event_id") or "").strip()
+    event_id = explicit_event_id or hashlib.sha256(raw_body).hexdigest()
+
+    if WebhookEvent.objects.filter(event_id=event_id).exists():
+        return "duplicate"
+
+    # Handle Refund Webhooks
+    if event_type == "REFUND_STATUS_WEBHOOK" or refund_info:
+        cf_refund_id = str(refund_info.get("refund_id", "")).strip()
+        refund = Refund.objects.filter(cashfree_refund_id=cf_refund_id).first()
+        if refund:
+            r_status = str(refund_info.get("refund_status", "")).upper()
+            if r_status == "SUCCESS":
+                refund.status = Refund.Status.SUCCESS
+                refund.processed_at = refund.processed_at or timezone.now()
+            elif r_status in ("FAILED", "CANCELLED"):
+                refund.status = Refund.Status.FAILED
+            refund.raw_response = payload
+            refund.verified_at = timezone.now()
+            refund.save()
+        WebhookEvent.objects.create(
+            event_id=event_id,
+            event_type=event_type or "REFUND_STATUS_WEBHOOK",
+            cashfree_order_id=cf_order_id,
+            status=WebhookEvent.ProcessingStatus.PROCESSED if refund else WebhookEvent.ProcessingStatus.IGNORED,
+            payload=payload,
+        )
+        return "processed" if refund else "ignored"
+
+    if not cf_order_id:
+        WebhookEvent.objects.create(
+            event_id=event_id,
+            event_type=event_type,
+            status=WebhookEvent.ProcessingStatus.FAILED,
+            payload=payload,
+            error_message="Missing order_id",
+        )
+        raise ValidationError("Missing order_id.")
+
+    payment = Payment.objects.filter(cashfree_order_id=cf_order_id).first()
+    if not payment:
+        WebhookEvent.objects.create(
+            event_id=event_id,
+            event_type=event_type,
+            cashfree_order_id=cf_order_id,
+            status=WebhookEvent.ProcessingStatus.IGNORED,
+            payload=payload,
+            error_message="Payment not found",
+        )
+        return "not_found"
+
+    pay_status = str(payment_info.get("payment_status", "")).upper()
+
+    if event_type == "PAYMENT_SUCCESS_WEBHOOK" or pay_status == "SUCCESS":
+        cf_amount = payment_info.get("payment_amount") or order_info.get("order_amount")
+        cf_currency = str(payment_info.get("payment_currency") or order_info.get("order_currency") or payment.currency).upper()
+        if cf_amount is not None and Decimal(str(cf_amount)) != payment.amount:
+            WebhookEvent.objects.create(
+                event_id=event_id,
+                event_type=event_type,
+                cashfree_order_id=cf_order_id,
+                status=WebhookEvent.ProcessingStatus.FAILED,
+                payload=payload,
+                error_message="Amount mismatch",
+            )
+            raise ValidationError("Amount mismatch.")
+        if cf_currency != payment.currency:
+            WebhookEvent.objects.create(
+                event_id=event_id,
+                event_type=event_type,
+                cashfree_order_id=cf_order_id,
+                status=WebhookEvent.ProcessingStatus.FAILED,
+                payload=payload,
+                error_message="Currency mismatch",
+            )
+            raise ValidationError("Currency mismatch.")
+
+        mark_payment_success(
+            payment=payment,
+            cf_payment_id=str(payment_info.get("cf_payment_id", "")),
+            payment_method=str(payment_info.get("payment_group", "")),
+            transaction_reference=str(payment_info.get("bank_reference", "") or ""),
+            raw_payload=payload,
+        )
+    elif event_type in ("PAYMENT_FAILED_WEBHOOK", "PAYMENT_USER_DROPPED_WEBHOOK") or pay_status in (
+        "FAILED",
+        "USER_DROPPED",
+    ):
+        mark_payment_failed(payment=payment, raw_payload=payload)
+
+    WebhookEvent.objects.create(
+        event_id=event_id,
+        event_type=event_type or pay_status,
+        cashfree_order_id=cf_order_id,
+        status=WebhookEvent.ProcessingStatus.PROCESSED,
+        payload=payload,
+    )
+    return "processed"
