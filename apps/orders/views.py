@@ -10,6 +10,8 @@ from rest_framework.views import APIView
 from apps.accounts.permissions import require_admin_permission
 from apps.accounts.services import log_audit_event
 from apps.customers.models import Address
+from apps.inventory.services import commit_reserved_stock
+from apps.notifications.models import Notification
 from apps.orders.models import Order
 from apps.orders.serializers import CheckoutCreateOrderSerializer, OrderSerializer
 from apps.orders.services import cancel_order, create_order_from_cart, request_order_return
@@ -57,12 +59,35 @@ class CheckoutCreateOrderView(APIView):
         else:
             billing_snap = data.get("billing_address") or shipping_snap
 
+        payment_method = data.get("payment_method", "cashfree")
+        note = data.get("customer_note", "")
+        if payment_method == "cod":
+            note = f"{note} [Payment: Cash on Delivery]".strip()
+
         order = create_order_from_cart(
             user=request.user,
             shipping_address=shipping_snap,
             billing_address=billing_snap,
-            customer_note=data.get("customer_note", ""),
+            customer_note=note,
         )
+
+        if payment_method == "cod":
+            order.status = Order.OrderStatus.CONFIRMED
+            order.save(update_fields=["status", "updated_at"])
+            items = list(order.items.values_list("variant_id", "quantity"))
+            commit_reserved_stock(items=items, reference_id=order.order_number, actor=request.user)
+            Notification.objects.create(
+                user=request.user,
+                channel=Notification.Channel.IN_APP,
+                event_type="order.cod_confirmed",
+                title="Order Confirmed (COD)",
+                message=f"Cash on Delivery order {order.order_number} confirmed.",
+                metadata={"order_number": order.order_number},
+            )
+            return Response(
+                {"order": OrderSerializer(order).data, "payment": {"method": "cod"}},
+                status=status.HTTP_201_CREATED,
+            )
 
         payment_data = None
         if data.get("initiate_payment", True):

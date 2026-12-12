@@ -74,3 +74,6 @@ class CheckoutCreateOrderSerializer(serializers.Serializer):
     billing_address = serializers.DictField(required=False)
     customer_note = serializers.CharField(required=False, allow_blank=True, default="")
     return_url = serializers.URLField(required=False, default="http://localhost:3000/account")
+    payment_method = serializers.ChoiceField(
+        choices=["cashfree", "cod"], required=False, default="cashfree"
+    )
