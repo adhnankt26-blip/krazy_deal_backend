@@ -1,5 +1,6 @@
 from django.shortcuts import get_object_or_404
 from rest_framework import status
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -109,7 +110,11 @@ class CartApplyCouponView(APIView):
             return Response({"detail": "Your cart is empty."}, status=status.HTTP_400_BAD_REQUEST)
 
         subtotal = sum(i.variant.effective_price * i.quantity for i in items)
-        validate_and_calculate_coupon_discount(coupon=coupon, cart_items=items, subtotal=subtotal)
+        try:
+            validate_and_calculate_coupon_discount(coupon=coupon, cart_items=items, subtotal=subtotal)
+        except ValidationError as exc:
+            msg = exc.detail[0] if isinstance(exc.detail, list) and exc.detail else str(exc.detail)
+            return Response({"detail": str(msg)}, status=status.HTTP_400_BAD_REQUEST)
 
         cart.coupon = coupon
         cart.save(update_fields=["coupon", "updated_at"])
