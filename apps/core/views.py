@@ -117,6 +117,24 @@ class PublicHeroBannerImageView(APIView):
         return resp
 
 
+class PublicHeroBannerVideoView(APIView):
+    """Serve persistent promotional banner video bytes from PostgreSQL."""
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request, pk):
+        banner = get_object_or_404(HeroBanner, pk=pk)
+        if not banner.video_data:
+            return Response(status=404)
+        resp = HttpResponse(
+            bytes(banner.video_data),
+            content_type=banner.video_content_type or "video/mp4",
+        )
+        resp["Cache-Control"] = "public, max-age=3600"
+        return resp
+
+
 class PublicLandingPageView(APIView):
     """Public /landing configuration and active scheduled sections with products."""
 
