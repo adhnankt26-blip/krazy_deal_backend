@@ -202,6 +202,7 @@ class AdminProductSerializer(serializers.ModelSerializer):
             "is_bestseller",
             "is_landing_page",
             "is_home_page",
+            "display_order",
             "specifications",
             "meta_title",
             "meta_description",
