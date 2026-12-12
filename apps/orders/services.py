@@ -33,6 +33,7 @@ def create_order_from_cart(
     shipping_address: dict,
     billing_address: dict,
     customer_note: str = "",
+    delivery_type: str = "normal",
 ) -> Order:
     """
     Atomically lock inventory, snapshot cart prices/GST/addresses,
@@ -50,7 +51,11 @@ def create_order_from_cart(
     if not items:
         raise ValidationError("Your cart is empty.")
 
-    totals = calculate_cart_totals(cart, shipping_state=shipping_address.get("state", ""))
+    totals = calculate_cart_totals(
+        cart,
+        shipping_state=shipping_address.get("state", ""),
+        delivery_type=delivery_type,
+    )
     if totals.get("coupon_error"):
         raise ValidationError(totals["coupon_error"])
 

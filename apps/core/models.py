@@ -1,6 +1,7 @@
 import uuid
 from decimal import Decimal
 
+from django.conf import settings
 from django.db import models
 
 
@@ -82,12 +83,100 @@ class HeroBanner(TimeStampedUUIDModel):
         return self.title
 
 
+class PolicyPage(TimeStampedUUIDModel):
+    """Dynamic policy, legal, and informational page managed from the Admin App."""
+
+    class Category(models.TextChoices):
+        COMPANY = "company", "Company Information"
+        SHOPPING = "shopping", "Shopping Policies"
+        LEGAL = "legal", "Legal Policies"
+        SUPPORT = "support", "Customer Support"
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        PUBLISHED = "published", "Published"
+
+    class FooterGroup(models.TextChoices):
+        ABOUT = "about", "About KrazyDeal"
+        CUSTOMER_SERVICE = "customer_service", "Customer Service"
+        LEGAL = "legal", "Legal"
+        NONE = "none", "Hidden from Footer"
+
+    title = models.CharField(max_length=180)
+    slug = models.SlugField(max_length=180, unique=True, db_index=True)
+    category = models.CharField(
+        max_length=32, choices=Category.choices, default=Category.LEGAL, db_index=True
+    )
+    footer_group = models.CharField(
+        max_length=32, choices=FooterGroup.choices, default=FooterGroup.NONE, db_index=True
+    )
+    short_description = models.TextField(blank=True)
+    content = models.TextField(blank=True)
+    status = models.CharField(
+        max_length=16, choices=Status.choices, default=Status.DRAFT, db_index=True
+    )
+    published_at = models.DateTimeField(null=True, blank=True)
+    display_order = models.PositiveIntegerField(default=0, db_index=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="created_policy_pages",
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="updated_policy_pages",
+    )
+
+    class Meta:
+        ordering = ["display_order", "title"]
+        verbose_name = "Policy Page"
+        verbose_name_plural = "Policy Pages"
+
+    def __str__(self):
+        return f"{self.title} ({self.status})"
+
+
+class PolicyAttachment(TimeStampedUUIDModel):
+    """Image or document uploaded via the Policy Rich Text Editor."""
+
+    policy = models.ForeignKey(
+        PolicyPage,
+        on_delete=models.CASCADE,
+        related_name="attachments",
+        null=True,
+        blank=True,
+    )
+    file_name = models.CharField(max_length=255)
+    content_type = models.CharField(max_length=120)
+    file_size = models.PositiveIntegerField(default=0)
+    file_data = models.BinaryField()
+    is_image = models.BooleanField(default=False)
+    uploaded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="policy_attachments",
+    )
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return self.file_name
+
+
 class LandingPageConfig(TimeStampedUUIDModel):
     """Singleton-style configuration for the dedicated /landing page."""
 
     is_enabled = models.BooleanField(default=True)
     hero_badge = models.CharField(max_length=60, default="Exclusive Offers")
-    hero_title = models.CharField(max_length=180, default="CrazyDeal Mega Campaign")
+    hero_title = models.CharField(max_length=180, default="KrazyDeal Mega Campaign")
     hero_subtitle = models.TextField(
         blank=True,
         default="Curated deals, top categories, and limited-time offers selected just for you.",
@@ -146,3 +235,91 @@ class LandingPageSection(TimeStampedUUIDModel):
 
     def __str__(self):
         return self.title
+
+
+class PolicyPage(TimeStampedUUIDModel):
+    """Dynamic policy, legal, and informational page managed from the Admin App."""
+
+    class Category(models.TextChoices):
+        COMPANY = "company", "Company Information"
+        SHOPPING = "shopping", "Shopping Policies"
+        LEGAL = "legal", "Legal Policies"
+        SUPPORT = "support", "Customer Support"
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        PUBLISHED = "published", "Published"
+
+    class FooterGroup(models.TextChoices):
+        ABOUT = "about", "About KrazyDeal"
+        CUSTOMER_SERVICE = "customer_service", "Customer Service"
+        LEGAL = "legal", "Legal"
+        NONE = "none", "Hidden from Footer"
+
+    title = models.CharField(max_length=180)
+    slug = models.SlugField(max_length=180, unique=True, db_index=True)
+    category = models.CharField(
+        max_length=32, choices=Category.choices, default=Category.LEGAL, db_index=True
+    )
+    footer_group = models.CharField(
+        max_length=32, choices=FooterGroup.choices, default=FooterGroup.NONE, db_index=True
+    )
+    short_description = models.TextField(blank=True)
+    content = models.TextField(blank=True)
+    status = models.CharField(
+        max_length=16, choices=Status.choices, default=Status.DRAFT, db_index=True
+    )
+    published_at = models.DateTimeField(null=True, blank=True)
+    display_order = models.PositiveIntegerField(default=0, db_index=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="created_policy_pages",
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="updated_policy_pages",
+    )
+
+    class Meta:
+        ordering = ["display_order", "title"]
+        verbose_name = "Policy Page"
+        verbose_name_plural = "Policy Pages"
+
+    def __str__(self):
+        return f"{self.title} ({self.status})"
+
+
+class PolicyAttachment(TimeStampedUUIDModel):
+    """Image or document uploaded via the Policy Rich Text Editor."""
+
+    policy = models.ForeignKey(
+        PolicyPage,
+        on_delete=models.CASCADE,
+        related_name="attachments",
+        null=True,
+        blank=True,
+    )
+    file_name = models.CharField(max_length=255)
+    content_type = models.CharField(max_length=120)
+    file_size = models.PositiveIntegerField(default=0)
+    file_data = models.BinaryField()
+    is_image = models.BooleanField(default=False)
+    uploaded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="policy_attachments",
+    )
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return self.file_name

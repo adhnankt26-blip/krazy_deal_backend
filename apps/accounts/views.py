@@ -3,6 +3,7 @@ from datetime import timedelta
 from django.conf import settings
 from django.contrib.auth.tokens import default_token_generator
 from django.core.mail import send_mail
+from django.db import IntegrityError
 from django.utils import timezone
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
@@ -59,11 +60,24 @@ def _clear_auth_cookies(response: Response) -> None:
 class RegisterView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = []
+    throttle_scope = "register"
 
     def post(self, request):
         serializer = RegisterSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        user = serializer.save()
+        try:
+            user = serializer.save()
+        except IntegrityError as exc:
+            err_msg = str(exc).lower()
+            if "phone" in err_msg:
+                return Response(
+                    {"phone": ["Mobile number already registered."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            return Response(
+                {"email": ["Email already registered."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         refresh = RefreshToken.for_user(user)
         access = str(refresh.access_token)

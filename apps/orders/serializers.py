@@ -77,3 +77,6 @@ class CheckoutCreateOrderSerializer(serializers.Serializer):
     payment_method = serializers.ChoiceField(
         choices=["cashfree", "cod"], required=False, default="cashfree"
     )
+    delivery_type = serializers.ChoiceField(
+        choices=["normal", "express"], required=False, default="normal"
+    )

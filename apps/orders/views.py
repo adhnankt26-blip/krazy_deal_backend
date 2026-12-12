@@ -60,7 +60,10 @@ class CheckoutCreateOrderView(APIView):
             billing_snap = data.get("billing_address") or shipping_snap
 
         payment_method = data.get("payment_method", "cashfree")
+        delivery_type = data.get("delivery_type", "normal")
         note = data.get("customer_note", "")
+        if delivery_type == "express":
+            note = f"{note} [Delivery: Express Priority Dispatch (24-48 hrs)]".strip()
         if payment_method == "cod":
             note = f"{note} [Payment: Cash on Delivery]".strip()
 
@@ -69,6 +72,7 @@ class CheckoutCreateOrderView(APIView):
             shipping_address=shipping_snap,
             billing_address=billing_snap,
             customer_note=note,
+            delivery_type=delivery_type,
         )
 
         if payment_method == "cod":

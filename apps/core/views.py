@@ -1,13 +1,26 @@
+from django.core.cache import cache
 from django.db.models import Min, Q
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
+from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.core.models import HeroBanner, LandingPageConfig, LandingPageSection, WebsiteSettings
-from apps.core.serializers import HeroBannerSerializer, LandingPageConfigSerializer
+from apps.core.models import (
+    HeroBanner,
+    LandingPageConfig,
+    LandingPageSection,
+    PolicyAttachment,
+    PolicyPage,
+    WebsiteSettings,
+)
+from apps.core.serializers import (
+    HeroBannerSerializer,
+    LandingPageConfigSerializer,
+    PublicPolicyPageSerializer,
+)
 from apps.products.models import Product
 from apps.products.serializers import ProductListSerializer
 
@@ -206,3 +219,85 @@ class PublicLandingPageView(APIView):
                 "sections": sections_payload,
             }
         )
+
+
+POLICY_LIST_CACHE_KEY = "policy_pages:published_list"
+
+
+def invalidate_policy_cache(slug: str | None = None):
+    """Invalidate cached published policy list and optional individual policy detail."""
+    cache.delete(POLICY_LIST_CACHE_KEY)
+    if slug:
+        cache.delete(f"policy_pages:detail:{slug}")
+
+
+class PublicPolicyListView(APIView):
+    """Return published policy pages for the User App (cached & invalidated on publish/edit)."""
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        data = cache.get(POLICY_LIST_CACHE_KEY)
+        if data is None:
+            qs = PolicyPage.objects.filter(status=PolicyPage.Status.PUBLISHED).order_by(
+                "display_order", "title"
+            )
+            data = PublicPolicyPageSerializer(qs, many=True).data
+            cache.set(POLICY_LIST_CACHE_KEY, data, timeout=300)
+
+        category = request.query_params.get("category")
+        footer_group = request.query_params.get("footer_group")
+        search = (request.query_params.get("search") or "").strip().lower()
+
+        filtered = data
+        if category:
+            filtered = [item for item in filtered if item["category"] == category]
+        if footer_group:
+            filtered = [item for item in filtered if item["footer_group"] == footer_group]
+        if search:
+            filtered = [
+                item
+                for item in filtered
+                if search in item["title"].lower()
+                or search in (item["short_description"] or "").lower()
+            ]
+        return Response(filtered)
+
+
+class PublicPolicyDetailView(APIView):
+    """Return a single published policy page by slug."""
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request, slug: str):
+        cache_key = f"policy_pages:detail:{slug}"
+        data = cache.get(cache_key)
+        if data is None:
+            policy = PolicyPage.objects.filter(
+                slug=slug, status=PolicyPage.Status.PUBLISHED
+            ).first()
+            if not policy:
+                return Response(
+                    {"detail": "Policy page not found."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            data = PublicPolicyPageSerializer(policy).data
+            cache.set(cache_key, data, timeout=300)
+        return Response(data)
+
+
+class PublicPolicyAttachmentView(APIView):
+    """Serve uploaded policy images and documents."""
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request, pk):
+        attachment = get_object_or_404(PolicyAttachment, pk=pk)
+        response = HttpResponse(bytes(attachment.file_data), content_type=attachment.content_type)
+        disposition = "inline" if attachment.is_image or attachment.content_type == "application/pdf" else "attachment"
+        response["Content-Disposition"] = f'{disposition}; filename="{attachment.file_name}"'
+        response["Cache-Control"] = "public, max-age=86400"
+        return response

@@ -117,3 +117,107 @@ def test_rbac_role_permission_enforcement():
 
     client.force_authenticate(user=super_admin)
     assert client.get(reverse("admin-roles-list")).status_code == 200
+
+
+@pytest.mark.django_db
+def test_registration_normalization_duplicates_validation_and_login():
+    from django.core.cache import cache
+
+    cache.clear()
+    client = APIClient()
+
+    # 1. Successful registration with mixed-case email, spaces in phone, and whitespace in name
+    res = client.post(
+        reverse("auth-register"),
+        {
+            "email": "  MobileUser@KrazyDeal.in ",
+            "full_name": "  Afsal   Khan  ",
+            "phone": "98765-43210",
+            "password": "StrongPassword!123",
+        },
+        format="json",
+    )
+    assert res.status_code == 201
+    user = User.objects.get(email="mobileuser@krazydeal.in")
+    assert user.full_name == "Afsal Khan"
+    assert user.phone == "9876543210"
+    assert user.password != "StrongPassword!123"
+    assert user.password.startswith("pbkdf2_sha256$")
+    assert User.objects.filter(email="mobileuser@krazydeal.in").count() == 1
+
+    # 2. Immediate login works with normalized email
+    login_res = client.post(
+        reverse("auth-login"),
+        {"email": "mobileuser@krazydeal.in", "password": "StrongPassword!123"},
+        format="json",
+    )
+    assert login_res.status_code == 200
+    assert "access" in login_res.data
+
+    # 3. Duplicate email (case-insensitive) returns clear message
+    dup_email = client.post(
+        reverse("auth-register"),
+        {
+            "email": "MOBILEUSER@krazydeal.in",
+            "full_name": "Another User",
+            "password": "StrongPassword!123",
+        },
+        format="json",
+    )
+    assert dup_email.status_code == 400
+    assert dup_email.data["email"][0] == "Email already registered."
+
+    # 4. Duplicate phone (different formatting) returns clear message
+    dup_phone = client.post(
+        reverse("auth-register"),
+        {
+            "email": "other@krazydeal.in",
+            "full_name": "Other User",
+            "phone": "98765 43210",
+            "password": "StrongPassword!123",
+        },
+        format="json",
+    )
+    assert dup_phone.status_code == 400
+    assert dup_phone.data["phone"][0] == "Mobile number already registered."
+
+    # 5. Multiple users with blank/whitespace phone register cleanly without IntegrityError
+    u1 = client.post(
+        reverse("auth-register"),
+        {
+            "email": "nophone1@krazydeal.in",
+            "full_name": "No Phone One",
+            "phone": "   ",
+            "password": "StrongPassword!123",
+        },
+        format="json",
+    )
+    u2 = client.post(
+        reverse("auth-register"),
+        {
+            "email": "nophone2@krazydeal.in",
+            "full_name": "No Phone Two",
+            "phone": "",
+            "password": "StrongPassword!123",
+        },
+        format="json",
+    )
+    assert u1.status_code == 201
+    assert u2.status_code == 201
+
+    # 6. Invalid email and weak password
+    bad_email = client.post(
+        reverse("auth-register"),
+        {"email": "not-an-email", "full_name": "Bad Email", "password": "StrongPassword!123"},
+        format="json",
+    )
+    assert bad_email.status_code == 400
+    assert bad_email.data["email"][0] == "Invalid email address."
+
+    weak_pw = client.post(
+        reverse("auth-register"),
+        {"email": "weakpw@krazydeal.in", "full_name": "Weak PW", "password": "password"},
+        format="json",
+    )
+    assert weak_pw.status_code == 400
+    assert "password" in weak_pw.data

@@ -38,6 +38,14 @@ class Product(TimeStampedUUIDModel):
     is_bestseller = models.BooleanField(default=False, db_index=True)
     is_landing_page = models.BooleanField(default=False, db_index=True)
     is_home_page = models.BooleanField(default=True, db_index=True)
+    allow_normal_delivery = models.BooleanField(default=True)
+    allow_express_delivery = models.BooleanField(default=False)
+    express_delivery_fee = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        default=Decimal("0.00"),
+        validators=[MinValueValidator(Decimal("0.00"))],
+    )
     display_order = models.PositiveIntegerField(default=0, db_index=True)
     specifications = models.JSONField(default=dict, blank=True)
     meta_title = models.CharField(max_length=160, blank=True)

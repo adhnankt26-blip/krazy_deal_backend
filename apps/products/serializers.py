@@ -89,6 +89,9 @@ class ProductListSerializer(serializers.ModelSerializer):
             "is_bestseller",
             "is_landing_page",
             "is_home_page",
+            "allow_normal_delivery",
+            "allow_express_delivery",
+            "express_delivery_fee",
             "average_rating",
             "review_count",
         ]
@@ -202,6 +205,9 @@ class AdminProductSerializer(serializers.ModelSerializer):
             "is_bestseller",
             "is_landing_page",
             "is_home_page",
+            "allow_normal_delivery",
+            "allow_express_delivery",
+            "express_delivery_fee",
             "display_order",
             "specifications",
             "meta_title",
@@ -210,6 +216,21 @@ class AdminProductSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
         read_only_fields = ["id", "created_at", "updated_at"]
+
+    def validate(self, attrs):
+        normal = attrs.get(
+            "allow_normal_delivery",
+            getattr(self.instance, "allow_normal_delivery", True),
+        )
+        express = attrs.get(
+            "allow_express_delivery",
+            getattr(self.instance, "allow_express_delivery", False),
+        )
+        if not normal and not express:
+            raise serializers.ValidationError(
+                "Enable at least one delivery option (Normal Delivery or Express Delivery)."
+            )
+        return attrs
 
 
 class AdminProductVariantSerializer(serializers.ModelSerializer):

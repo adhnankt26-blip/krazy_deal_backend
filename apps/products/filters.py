@@ -6,6 +6,7 @@ from apps.products.models import Product
 
 class ProductFilter(django_filters.FilterSet):
     category = django_filters.CharFilter(method="filter_category")
+    brand = django_filters.CharFilter(field_name="brand", lookup_expr="icontains")
     min_price = django_filters.NumberFilter(method="filter_min_price")
     max_price = django_filters.NumberFilter(method="filter_max_price")
     in_stock = django_filters.BooleanFilter(method="filter_in_stock")
@@ -13,7 +14,6 @@ class ProductFilter(django_filters.FilterSet):
     class Meta:
         model = Product
         fields = [
-            "brand",
             "is_featured",
             "is_trending",
             "is_bestseller",

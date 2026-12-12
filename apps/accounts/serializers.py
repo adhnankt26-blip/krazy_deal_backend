@@ -1,4 +1,7 @@
+import re
+
 from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from rest_framework import serializers
 
@@ -47,19 +50,52 @@ class UserSummarySerializer(serializers.ModelSerializer):
 
 
 class RegisterSerializer(serializers.ModelSerializer):
+    full_name = serializers.CharField(max_length=150)
+    email = serializers.EmailField(
+        error_messages={"invalid": "Invalid email address."}
+    )
+    phone = serializers.CharField(
+        max_length=20, required=False, allow_blank=True, allow_null=True
+    )
     password = serializers.CharField(write_only=True, min_length=8)
 
     class Meta:
         model = User
         fields = ["email", "phone", "full_name", "password"]
 
-    def validate_password(self, value):
-        validate_password(value)
-        return value
+    def validate_full_name(self, value: str) -> str:
+        cleaned = " ".join((value or "").split())
+        if len(cleaned) < 2:
+            raise serializers.ValidationError("Please enter your full name (at least 2 characters).")
+        return cleaned
 
-    def validate_phone(self, value):
-        if value == "":
+    def validate_email(self, value: str) -> str:
+        normalized = (value or "").strip().lower()
+        if User.objects.filter(email__iexact=normalized).exists():
+            raise serializers.ValidationError("Email already registered.")
+        return normalized
+
+    def validate_phone(self, value: str | None) -> str | None:
+        if value is None:
             return None
+        cleaned = re.sub(r"[\s\-()]+", "", value.strip())
+        if not cleaned:
+            return None
+        if not re.fullmatch(r"\+?\d{10,15}", cleaned):
+            raise serializers.ValidationError(
+                "Please enter a valid 10-to-15 digit mobile number."
+            )
+        if User.objects.filter(phone=cleaned).exists():
+            raise serializers.ValidationError("Mobile number already registered.")
+        return cleaned
+
+    def validate_password(self, value: str) -> str:
+        try:
+            validate_password(value)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(
+                list(exc.messages) if exc.messages else ["Password does not meet requirements."]
+            ) from exc
         return value
 
     @transaction.atomic

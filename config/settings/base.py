@@ -159,6 +159,7 @@ REST_FRAMEWORK = {
         "anon": "60/minute",
         "user": "120/minute",
         "login": "5/minute",
+        "register": "10/minute",
         "password_reset": "3/minute",
         "checkout": "10/minute",
     },

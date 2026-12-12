@@ -6,6 +6,9 @@ from .views import (
     PublicHeroBannerVideoView,
     PublicHeroBannersView,
     PublicLandingPageView,
+    PublicPolicyAttachmentView,
+    PublicPolicyDetailView,
+    PublicPolicyListView,
     PublicWebsiteSettingsView,
 )
 
@@ -16,4 +19,7 @@ urlpatterns = [
     path("settings/banners/<uuid:pk>/image/", PublicHeroBannerImageView.as_view(), name="public-banner-image"),
     path("settings/banners/<uuid:pk>/video/", PublicHeroBannerVideoView.as_view(), name="public-banner-video"),
     path("settings/landing/", PublicLandingPageView.as_view(), name="public-landing"),
+    path("policies/", PublicPolicyListView.as_view(), name="public-policy-list"),
+    path("policies/attachments/<uuid:pk>/", PublicPolicyAttachmentView.as_view(), name="public-policy-attachment"),
+    path("policies/<slug:slug>/", PublicPolicyDetailView.as_view(), name="public-policy-detail"),
 ]

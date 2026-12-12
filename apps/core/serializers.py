@@ -1,6 +1,9 @@
+from django.utils import timezone
+from django.utils.text import slugify
 from rest_framework import serializers
 
-from apps.core.models import HeroBanner, LandingPageConfig, LandingPageSection
+from apps.core.models import HeroBanner, LandingPageConfig, LandingPageSection, PolicyPage
+from apps.core.sanitizer import sanitize_html
 
 
 def resolve_banner_image_url(banner: HeroBanner, variant: str, request=None) -> str | None:
@@ -137,3 +140,69 @@ class LandingPageSectionSerializer(serializers.ModelSerializer):
             "created_at",
         ]
         read_only_fields = ["id", "category_name", "created_at"]
+
+
+class PublicPolicyPageSerializer(serializers.ModelSerializer):
+    """Public read-only serializer for published policy pages."""
+
+    class Meta:
+        model = PolicyPage
+        fields = [
+            "id",
+            "title",
+            "slug",
+            "category",
+            "footer_group",
+            "short_description",
+            "content",
+            "published_at",
+            "updated_at",
+            "display_order",
+        ]
+
+
+class PolicyPageAdminSerializer(serializers.ModelSerializer):
+    """Admin serializer with XSS HTML sanitization and slug normalization."""
+
+    class Meta:
+        model = PolicyPage
+        fields = [
+            "id",
+            "title",
+            "slug",
+            "category",
+            "footer_group",
+            "short_description",
+            "content",
+            "status",
+            "published_at",
+            "display_order",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ["id", "published_at", "created_at", "updated_at"]
+
+    def validate_slug(self, value: str) -> str:
+        normalized = slugify(value)
+        if not normalized:
+            raise serializers.ValidationError("Slug must contain letters or numbers.")
+        qs = PolicyPage.objects.filter(slug=normalized)
+        if self.instance is not None:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError("A policy page with this slug already exists.")
+        return normalized
+
+    def validate_content(self, value: str) -> str:
+        return sanitize_html(value)
+
+    def create(self, validated_data):
+        if validated_data.get("status") == PolicyPage.Status.PUBLISHED:
+            validated_data["published_at"] = timezone.now()
+        return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        new_status = validated_data.get("status", instance.status)
+        if new_status == PolicyPage.Status.PUBLISHED and not instance.published_at:
+            validated_data["published_at"] = timezone.now()
+        return super().update(instance, validated_data)

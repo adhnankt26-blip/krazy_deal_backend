@@ -4,7 +4,9 @@ from apps.core.models import WebsiteSettings
 from apps.coupons.services import quantize_money, validate_and_calculate_coupon_discount
 
 
-def calculate_cart_totals(cart, *, shipping_state: str = "") -> dict:
+def calculate_cart_totals(
+    cart, *, shipping_state: str = "", delivery_type: str = "normal"
+) -> dict:
     """Compute Decimal subtotal, coupon discount, GST breakdown, shipping, and grand total."""
     items = list(cart.items.select_related("variant__product__category", "variant__inventory").all())
     subtotal = Decimal("0.00")
@@ -52,7 +54,24 @@ def calculate_cart_totals(cart, *, shipping_state: str = "") -> dict:
     free_threshold = settings_obj.free_shipping_threshold if settings_obj else Decimal("499.00")
 
     net_merchandise = subtotal - discount_total
-    if not items or net_merchandise >= free_threshold:
+    normal_available = all(item.variant.product.allow_normal_delivery for item in items) if items else True
+    express_available = all(item.variant.product.allow_express_delivery for item in items) if items else False
+    express_fee = (
+        max((item.variant.product.express_delivery_fee for item in items), default=Decimal("0.00"))
+        if express_available
+        else Decimal("0.00")
+    )
+
+    selected_delivery = "express" if (
+        (delivery_type == "express" and express_available)
+        or (not normal_available and express_available)
+    ) else "normal"
+
+    if not items:
+        shipping_fee = Decimal("0.00")
+    elif selected_delivery == "express":
+        shipping_fee = express_fee
+    elif net_merchandise >= free_threshold:
         shipping_fee = Decimal("0.00")
     else:
         shipping_fee = default_shipping
@@ -70,4 +89,13 @@ def calculate_cart_totals(cart, *, shipping_state: str = "") -> dict:
         "grand_total": str(grand_total),
         "coupon_code": cart.coupon.code if cart.coupon else None,
         "coupon_error": coupon_error,
+        "delivery_options": {
+            "normal_available": normal_available,
+            "express_available": express_available,
+            "express_fee": str(quantize_money(express_fee)),
+            "normal_fee": str(
+                Decimal("0.00") if (not items or net_merchandise >= free_threshold) else quantize_money(default_shipping)
+            ),
+            "selected_delivery_type": selected_delivery,
+        },
     }
