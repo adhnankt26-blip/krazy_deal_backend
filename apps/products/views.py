@@ -1,7 +1,8 @@
+import difflib
 import json
 import urllib.request
 
-from django.db.models import Min
+from django.db.models import Min, Q
 from django.db.models.deletion import ProtectedError
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
@@ -47,8 +48,26 @@ class PublicProductListView(generics.ListAPIView):
             qs = qs.order_by("lowest_price")
         elif sort == "price_desc":
             qs = qs.order_by("-lowest_price")
+        elif sort == "popular":
+            qs = qs.order_by("-is_bestseller", "-is_trending", "display_order", "-created_at")
         else:
-            qs = qs.order_by("-created_at")
+            qs = qs.order_by("display_order", "-created_at")
+        return qs
+
+    def filter_queryset(self, queryset):
+        qs = super().filter_queryset(queryset)
+        search_q = self.request.query_params.get("search", "").strip()
+        if search_q and not qs.exists():
+            candidates = list(
+                Product.objects.filter(status=Product.Status.ACTIVE).values_list("id", "name")
+            )
+            name_map = {name.lower(): pid for pid, name in candidates}
+            matches = difflib.get_close_matches(
+                search_q.lower(), list(name_map.keys()), n=8, cutoff=0.45
+            )
+            if matches:
+                matched_ids = [name_map[m] for m in matches]
+                qs = queryset.filter(id__in=matched_ids)
         return qs
 
 
@@ -58,12 +77,39 @@ class ProductSuggestionsView(APIView):
 
     def get(self, request):
         q = request.query_params.get("q", "").strip()
+        popular = list(
+            Product.objects.filter(status=Product.Status.ACTIVE)
+            .order_by("-is_featured", "-is_trending", "display_order", "-created_at")
+            .values("id", "name", "slug", "brand")[:6]
+        )
         if len(q) < 2:
-            return Response({"suggestions": []})
-        products = Product.objects.filter(
-            status=Product.Status.ACTIVE, name__icontains=q
-        ).values("id", "name", "slug", "brand")[:8]
-        return Response({"suggestions": list(products)})
+            return Response({"suggestions": [], "popular": popular})
+
+        products = list(
+            Product.objects.filter(status=Product.Status.ACTIVE)
+            .filter(
+                Q(name__icontains=q)
+                | Q(brand__icontains=q)
+                | Q(category__name__icontains=q)
+            )
+            .values("id", "name", "slug", "brand")[:8]
+        )
+        if len(products) < 3:
+            all_active = list(
+                Product.objects.filter(status=Product.Status.ACTIVE).values(
+                    "id", "name", "slug", "brand"
+                )
+            )
+            existing_ids = {p["id"] for p in products}
+            names = {p["name"].lower(): p for p in all_active}
+            close = difflib.get_close_matches(q.lower(), list(names.keys()), n=5, cutoff=0.45)
+            for m in close:
+                item = names[m]
+                if item["id"] not in existing_ids:
+                    products.append(item)
+                    existing_ids.add(item["id"])
+
+        return Response({"suggestions": products[:8], "popular": popular})
 
 
 class PublicProductDetailView(generics.RetrieveAPIView):
