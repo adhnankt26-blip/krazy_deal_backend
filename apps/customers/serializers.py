@@ -1,7 +1,12 @@
-from django.db import transaction
+import re
+
+from django.contrib.auth import get_user_model
+from django.db import IntegrityError, transaction
 from rest_framework import serializers
 
 from apps.customers.models import Address, CustomerProfile, Wishlist
+
+User = get_user_model()
 
 
 class CustomerProfileSerializer(serializers.ModelSerializer):
@@ -33,13 +38,43 @@ class CustomerProfileSerializer(serializers.ModelSerializer):
         request = self.context.get("request")
         return request.build_absolute_uri(path) if request else path
 
+    def validate_full_name(self, value: str) -> str:
+        cleaned = (value or "").strip()
+        if len(cleaned) < 2:
+            raise serializers.ValidationError("Please enter your full name (at least 2 characters).")
+        return cleaned
+
+    def validate_phone(self, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = re.sub(r"[\s\-()]+", "", value.strip())
+        if not cleaned:
+            return None
+        if not re.fullmatch(r"\+?\d{10,15}", cleaned):
+            raise serializers.ValidationError(
+                "Please enter a valid 10-to-15 digit mobile number."
+            )
+        qs = User.objects.filter(phone=cleaned)
+        if self.instance is not None:
+            qs = qs.exclude(pk=self.instance.user_id)
+        if qs.exists():
+            raise serializers.ValidationError(
+                "This mobile number is already registered with another account."
+            )
+        return cleaned
+
     @transaction.atomic
     def update(self, instance, validated_data):
         user_data = validated_data.pop("user", {})
         if user_data:
             for attr, val in user_data.items():
                 setattr(instance.user, attr, val if val != "" else None)
-            instance.user.save(update_fields=list(user_data.keys()))
+            try:
+                instance.user.save(update_fields=list(user_data.keys()))
+            except IntegrityError as exc:
+                raise serializers.ValidationError(
+                    {"phone": ["This mobile number is already registered with another account."]}
+                ) from exc
         return super().update(instance, validated_data)
 
 

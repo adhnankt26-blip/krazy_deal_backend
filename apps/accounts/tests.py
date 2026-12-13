@@ -241,3 +241,35 @@ def test_password_reset_request_sends_clickable_link(mailoutbox):
     assert len(mailoutbox) == 1
     assert "/forgot-password?uid=" in mailoutbox[0].body
     assert "&token=" in mailoutbox[0].body
+
+
+@pytest.mark.django_db
+def test_password_reset_request_does_not_block_on_slow_smtp(settings, monkeypatch):
+    import time
+
+    from django.core.cache import cache
+
+    cache.clear()
+    settings.EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
+    settings.EMAIL_HOST = "smtp.gmail.com"
+    settings.EMAIL_HOST_USER = "sender@krazydeal.in"
+
+    def slow_send_mail(*args, **kwargs):
+        time.sleep(5)
+        return 1
+
+    monkeypatch.setattr("apps.core.email.send_mail", slow_send_mail)
+
+    User.objects.create_user(
+        email="slowsmtp@krazydeal.in", password="OldPassword!123", full_name="Slow SMTP"
+    )
+    client = APIClient()
+    start = time.monotonic()
+    res = client.post(
+        reverse("auth-password-reset"),
+        {"email": "slowsmtp@krazydeal.in"},
+        format="json",
+    )
+    elapsed = time.monotonic() - start
+    assert res.status_code == 200
+    assert elapsed < 1.0

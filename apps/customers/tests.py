@@ -78,3 +78,54 @@ def test_customer_profile_addresses_and_wishlist():
     assert wl_add.status_code == 201
     wl_del = client.delete(reverse("customer-wishlist-delete", args=[prod.id]))
     assert wl_del.status_code == 204
+
+
+@pytest.mark.django_db
+def test_customer_profile_phone_validation_and_duplicate_check():
+    user = User.objects.create_user(
+        email="primary@krazydeal.in",
+        password="Password!123",
+        full_name="Primary User",
+        phone="9876543210",
+    )
+    User.objects.create_user(
+        email="taken@krazydeal.in",
+        password="Password!123",
+        full_name="Other User",
+        phone="9916248494",
+    )
+    client = APIClient()
+    client.force_authenticate(user=user)
+
+    # Updating with another user's phone returns 400 (not 500 IntegrityError)
+    dup_res = client.patch(
+        reverse("customer-profile"),
+        {
+            "full_name": "Primary User",
+            "phone": "9916248494",
+            "date_of_birth": "2015-10-16",
+            "gender": "male",
+            "newsletter_subscribed": True,
+        },
+        format="json",
+    )
+    assert dup_res.status_code == 400
+    assert "phone" in dup_res.data
+
+    # Updating with own phone and profile fields succeeds
+    ok_res = client.patch(
+        reverse("customer-profile"),
+        {
+            "full_name": "Primary Updated",
+            "phone": "9876543210",
+            "date_of_birth": "2015-10-16",
+            "gender": "male",
+            "newsletter_subscribed": True,
+        },
+        format="json",
+    )
+    assert ok_res.status_code == 200
+    assert ok_res.data["full_name"] == "Primary Updated"
+    assert ok_res.data["phone"] == "9876543210"
+    assert ok_res.data["date_of_birth"] == "2015-10-16"
+    assert ok_res.data["gender"] == "male"

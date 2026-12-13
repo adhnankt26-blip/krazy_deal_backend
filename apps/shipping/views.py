@@ -1,5 +1,3 @@
-from django.conf import settings
-from django.core.mail import send_mail
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, serializers, status
@@ -9,6 +7,7 @@ from rest_framework.views import APIView
 
 from apps.accounts.permissions import require_admin_permission
 from apps.accounts.services import log_audit_event
+from apps.core.email import send_email_async
 from apps.notifications.models import Notification
 from apps.orders.models import Order
 from apps.shipping.models import Shipment, TrackingEvent
@@ -91,7 +90,7 @@ class AdminCreateShipmentView(APIView):
                 message=f"Order {order.order_number} shipped via {courier_name}. Tracking ID: {tracking_id}",
                 metadata={"order_number": order.order_number, "tracking_id": tracking_id},
             )
-            send_mail(
+            send_email_async(
                 subject=f"KrazyDeal Order {order.order_number} Shipped",
                 message=(
                     f"Hi {order.user.full_name},\n\n"
@@ -99,9 +98,7 @@ class AdminCreateShipmentView(APIView):
                     f"Tracking ID: {tracking_id}\n"
                     + (f"Track here: {tracking_url}\n" if tracking_url else "")
                 ),
-                from_email=getattr(settings, "DEFAULT_FROM_EMAIL", "noreply@krazydeal.in"),
                 recipient_list=[order.user.email],
-                fail_silently=True,
             )
         log_audit_event(
             actor=request.user,

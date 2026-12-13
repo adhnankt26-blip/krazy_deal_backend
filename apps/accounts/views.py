@@ -2,7 +2,6 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.contrib.auth.tokens import default_token_generator
-from django.core.mail import send_mail
 from django.db import IntegrityError
 from django.utils import timezone
 from django.utils.encoding import force_bytes, force_str
@@ -27,6 +26,7 @@ from apps.accounts.serializers import (
     UserSummarySerializer,
 )
 from apps.accounts.services import log_audit_event
+from apps.core.email import send_email_async
 
 MAX_FAILED_LOGINS = 5
 LOCKOUT_MINUTES = 15
@@ -227,17 +227,15 @@ class PasswordResetRequestView(APIView):
                 f"<p style='font-size:12px;color:#64748b;'>If you did not request this, you can safely ignore this email.</p>"
                 f"</div>"
             )
-            send_mail(
+            send_email_async(
                 subject="KrazyDeal Password Reset",
                 message=(
                     f"Hi {user.full_name},\n\n"
                     f"Click the link below to reset your KrazyDeal password:\n{reset_url}\n\n"
                     f"If you did not request this, please ignore this email."
                 ),
-                from_email=getattr(settings, "DEFAULT_FROM_EMAIL", "noreply@krazydeal.in"),
                 recipient_list=[user.email],
                 html_message=html_body,
-                fail_silently=True,
             )
         return Response(
             {"detail": "If an account with that email exists, a password reset link has been sent."},
