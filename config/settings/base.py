@@ -207,7 +207,7 @@ CELERY_RESULT_SERIALIZER = "json"
 CELERY_TIMEZONE = TIME_ZONE
 
 # Cashfree (Backend Only)
-CASHFREE_ENV = os.environ.get("CASHFREE_ENV", "SANDBOX")
+CASHFREE_ENV = os.environ.get("CASHFREE_ENV", "SANDBOX").strip().upper()
 CASHFREE_APP_ID = os.environ.get("CASHFREE_APP_ID", "")
 CASHFREE_SECRET_KEY = os.environ.get("CASHFREE_SECRET_KEY", "")
 CASHFREE_WEBHOOK_SECRET = os.environ.get("CASHFREE_WEBHOOK_SECRET", "")

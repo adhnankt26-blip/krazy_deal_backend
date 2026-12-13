@@ -30,6 +30,14 @@ class CashfreeClient:
     def _ensure_credentials(self):
         if not self.app_id or not self.secret_key:
             raise CashfreeError("Cashfree credentials are not configured on the server.")
+        if self.env == "PRODUCTION" and self.secret_key.startswith("cfsk_ma_test_"):
+            raise CashfreeError(
+                "Cashfree environment mismatch: PRODUCTION mode cannot use sandbox credentials."
+            )
+        if self.env != "PRODUCTION" and self.secret_key.startswith("cfsk_ma_prod_"):
+            raise CashfreeError(
+                "Cashfree environment mismatch: SANDBOX mode cannot use production credentials."
+            )
 
     def _headers(self, idempotency_key: str | None = None) -> dict:
         self._ensure_credentials()

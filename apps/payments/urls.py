@@ -1,8 +1,9 @@
 from django.urls import path
 
-from apps.payments.views import CashfreeVerifyView, CashfreeWebhookView
+from apps.payments.views import CashfreeRetryView, CashfreeVerifyView, CashfreeWebhookView
 
 urlpatterns = [
     path("cashfree/verify/", CashfreeVerifyView.as_view(), name="cashfree-verify"),
+    path("cashfree/retry/", CashfreeRetryView.as_view(), name="cashfree-retry"),
     path("cashfree/webhook/", CashfreeWebhookView.as_view(), name="cashfree-webhook"),
 ]

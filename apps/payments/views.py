@@ -1,6 +1,7 @@
 import json
 from decimal import Decimal
 
+from django.conf import settings
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, serializers, status
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -9,11 +10,12 @@ from rest_framework.views import APIView
 
 from apps.accounts.permissions import require_admin_permission
 from apps.accounts.services import log_audit_event
-from apps.payments.cashfree import CashfreeClient
+from apps.payments.cashfree import CashfreeClient, CashfreeError
 from apps.payments.models import Payment, Refund
 from apps.payments.services import (
     initiate_refund,
     process_cashfree_webhook,
+    retry_cashfree_payment,
     sync_refund_status_with_cashfree,
     verify_payment_with_cashfree,
 )
@@ -82,6 +84,52 @@ class CashfreeVerifyView(APIView):
 
         payment = verify_payment_with_cashfree(cashfree_order_id=cf_order_id)
         return Response(PaymentSerializer(payment).data)
+
+
+class CashfreeRetryView(APIView):
+    """Create a fresh Cashfree payment session for a failed/pending order without duplicating it."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        cf_order_id = str(request.data.get("cashfree_order_id", "")).strip()
+        if not cf_order_id:
+            return Response(
+                {"detail": "cashfree_order_id is required."}, status=status.HTTP_400_BAD_REQUEST
+            )
+        payment = Payment.objects.select_related("order").filter(cashfree_order_id=cf_order_id).first()
+        if not payment:
+            return Response({"detail": "Payment record not found."}, status=status.HTTP_404_NOT_FOUND)
+        if not request.user.is_staff and payment.order.user_id != request.user.id:
+            return Response(
+                {"detail": "Not authorized to retry this payment."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        return_url = str(
+            request.data.get("return_url")
+            or f"{getattr(settings, 'FRONTEND_URL', 'https://krazy-deal-user.vercel.app').rstrip('/')}/checkout?cf_order_id={{order_id}}"
+        )
+        try:
+            retried = retry_cashfree_payment(cashfree_order_id=cf_order_id, return_url=return_url)
+        except CashfreeError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+
+        return Response(
+            {
+                "cashfree_order_id": retried.cashfree_order_id,
+                "payment_session_id": retried.payment_session_id,
+                "cashfree_env": (
+                    "production"
+                    if getattr(settings, "CASHFREE_ENV", "SANDBOX").strip().upper() == "PRODUCTION"
+                    else "sandbox"
+                ),
+                "order_number": retried.order.order_number,
+                "amount": str(retried.amount),
+                "currency": retried.currency,
+                "status": retried.status,
+            }
+        )
 
 
 class CashfreeWebhookView(APIView):

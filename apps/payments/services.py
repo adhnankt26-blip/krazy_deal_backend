@@ -8,7 +8,11 @@ from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from apps.inventory.models import StockMovement
-from apps.inventory.services import commit_reserved_stock, release_reserved_stock
+from apps.inventory.services import (
+    commit_reserved_stock,
+    release_reserved_stock,
+    reserve_stock_for_items,
+)
 from apps.notifications.models import Notification
 from apps.orders.models import Order
 from apps.payments.cashfree import CashfreeClient
@@ -168,6 +172,82 @@ def verify_payment_with_cashfree(
         return mark_payment_failed(payment=payment, raw_payload=failed_payload)
 
     return payment
+
+
+@transaction.atomic
+def retry_cashfree_payment(
+    *,
+    cashfree_order_id: str,
+    return_url: str,
+    client: CashfreeClient | None = None,
+) -> Payment:
+    """Create a fresh Cashfree payment session for an unpaid/failed order without duplicating it."""
+    payment = (
+        Payment.objects.select_for_update()
+        .select_related("order__user")
+        .filter(cashfree_order_id=cashfree_order_id)
+        .first()
+    )
+    if not payment:
+        raise ValidationError("Payment record not found.")
+
+    order = Order.objects.select_for_update().get(pk=payment.order_id)
+    if (
+        order.payment_status == Order.PaymentStatus.PAID
+        or Payment.objects.filter(order=order, status=Payment.Status.SUCCESS).exists()
+    ):
+        raise ValidationError("Order has already been paid.")
+
+    cf_client = client or CashfreeClient()
+
+    # Check if the current Cashfree order actually succeeded or failed before creating a new session
+    if payment.status in (Payment.Status.INITIATED, Payment.Status.PENDING):
+        try:
+            verified = verify_payment_with_cashfree(
+                cashfree_order_id=payment.cashfree_order_id, client=cf_client
+            )
+            if verified.status == Payment.Status.SUCCESS:
+                return verified
+            if verified.status == Payment.Status.PENDING and verified.payment_session_id:
+                return verified
+            payment = verified
+            order.refresh_from_db()
+        except Exception:
+            if payment.payment_session_id:
+                return payment
+
+    if order.status == Order.OrderStatus.CANCELLED:
+        if order.cancellation_reason != "Payment failed":
+            raise ValidationError("Cancelled orders cannot be retried.")
+        items = list(order.items.values_list("variant_id", "quantity"))
+        reserve_stock_for_items(items=items, reference_id=order.order_number, actor=order.user)
+        order.status = Order.OrderStatus.PENDING
+        order.payment_status = Order.PaymentStatus.PENDING
+        order.cancellation_reason = ""
+        order.save(update_fields=["status", "payment_status", "cancellation_reason", "updated_at"])
+
+    cf_order_id = f"cf_{order.order_number}_{uuid.uuid4().hex[:6]}"
+    idempotency_key = uuid.uuid4().hex
+    cf_response = cf_client.create_order(
+        order_id=cf_order_id,
+        order_amount=order.grand_total,
+        customer_id=str(order.user_id),
+        customer_email=order.user.email,
+        customer_phone=order.user.phone or "9999999999",
+        return_url=return_url,
+        idempotency_key=idempotency_key,
+    )
+
+    return Payment.objects.create(
+        order=order,
+        customer=order.user,
+        cashfree_order_id=cf_response.get("order_id", cf_order_id),
+        payment_session_id=cf_response.get("payment_session_id", ""),
+        idempotency_key=idempotency_key,
+        amount=order.grand_total,
+        currency="INR",
+        status=Payment.Status.PENDING,
+    )
 
 
 @transaction.atomic

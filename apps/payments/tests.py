@@ -12,9 +12,15 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.test import APIClient
 
 from apps.orders.models import Order
-from apps.payments.cashfree import CashfreeClient
+from apps.payments.cashfree import CashfreeClient, CashfreeError
 from apps.payments.models import Payment, Refund, WebhookEvent
-from apps.payments.services import initiate_refund, mark_payment_success, process_cashfree_webhook
+from apps.payments.services import (
+    initiate_refund,
+    mark_payment_failed,
+    mark_payment_success,
+    process_cashfree_webhook,
+    retry_cashfree_payment,
+)
 
 User = get_user_model()
 
@@ -89,7 +95,7 @@ def test_webhook_signature_replay_and_amount_verification():
             },
         }
     ).encode("utf-8")
-    mismatch_sig = _sign_webhook("test_webhook_secret", now_ts, mismatch_body)
+    _sign_webhook("test_webhook_secret", now_ts, mismatch_body)
     with pytest.raises(ValidationError):
         process_cashfree_webhook(payload=json.loads(mismatch_body), raw_body=mismatch_body)
     payment.refresh_from_db()
@@ -207,4 +213,111 @@ def test_verify_ownership_and_partial_refund_guards():
             reason="Too much",
             actor=owner,
             client=MockCFClient(),
+        )
+
+
+@override_settings(
+    CASHFREE_ENV="PRODUCTION",
+    CASHFREE_APP_ID="app_id",
+    CASHFREE_SECRET_KEY="cfsk_ma_test_sandbox_key",
+)
+def test_cashfree_rejects_sandbox_key_in_production():
+    client = CashfreeClient()
+    with pytest.raises(CashfreeError, match="environment mismatch"):
+        client._ensure_credentials()
+
+
+@override_settings(
+    CASHFREE_ENV="SANDBOX",
+    CASHFREE_APP_ID="app_id",
+    CASHFREE_SECRET_KEY="cfsk_ma_prod_live_key",
+)
+def test_cashfree_rejects_production_key_in_sandbox():
+    client = CashfreeClient()
+    with pytest.raises(CashfreeError, match="environment mismatch"):
+        client._ensure_credentials()
+
+
+@pytest.mark.django_db
+def test_retry_cashfree_payment_reuses_order_and_blocks_after_success():
+    from apps.categories.models import Category
+    from apps.inventory.models import Inventory
+    from apps.orders.models import OrderItem
+    from apps.products.models import Product, ProductVariant
+
+    cat = Category.objects.create(name="Audio", slug="audio")
+    prod = Product.objects.create(category=cat, name="Earbuds", slug="earbuds")
+    variant = ProductVariant.objects.create(
+        product=prod, sku="EAR-01", name="Black", selling_price=Decimal("500.00")
+    )
+    inv, _ = Inventory.objects.get_or_create(variant=variant)
+    inv.quantity_on_hand = 5
+    inv.reserved_quantity = 1
+    inv.save()
+
+    buyer = User.objects.create_user(
+        email="retry@krazydeal.in", password="StrongPassword!123", full_name="Retry Buyer"
+    )
+    order = Order.objects.create(
+        order_number="KD-RETRY-001",
+        user=buyer,
+        subtotal=Decimal("500.00"),
+        grand_total=Decimal("500.00"),
+        shipping_address_snapshot={"city": "Kochi"},
+        billing_address_snapshot={"city": "Kochi"},
+    )
+    OrderItem.objects.create(
+        order=order,
+        variant=variant,
+        product_name_snapshot=prod.name,
+        variant_name_snapshot=variant.name,
+        sku_snapshot=variant.sku,
+        unit_price=Decimal("500.00"),
+        quantity=1,
+        line_total=Decimal("500.00"),
+    )
+    failed_payment = Payment.objects.create(
+        order=order,
+        customer=buyer,
+        cashfree_order_id="cf_KD-RETRY-001_old",
+        payment_session_id="sess_old",
+        idempotency_key="idem_old",
+        amount=Decimal("500.00"),
+        currency="INR",
+        status=Payment.Status.PENDING,
+    )
+    mark_payment_failed(payment=failed_payment)
+    order.refresh_from_db()
+    inv.refresh_from_db()
+    assert order.status == Order.OrderStatus.CANCELLED
+    assert inv.reserved_quantity == 0
+
+    class MockRetryClient(CashfreeClient):
+        def create_order(self, **kwargs):
+            return {
+                "order_id": kwargs["order_id"],
+                "payment_session_id": "sess_new_retry",
+            }
+
+    retried = retry_cashfree_payment(
+        cashfree_order_id="cf_KD-RETRY-001_old",
+        return_url="https://krazy-deal-user.vercel.app/checkout?cf_order_id={order_id}",
+        client=MockRetryClient(),
+    )
+    order.refresh_from_db()
+    inv.refresh_from_db()
+    assert retried.order_id == order.id
+    assert retried.payment_session_id == "sess_new_retry"
+    assert retried.cashfree_order_id != "cf_KD-RETRY-001_old"
+    assert order.status == Order.OrderStatus.PENDING
+    assert inv.reserved_quantity == 1
+    assert Order.objects.filter(user=buyer).count() == 1
+
+    # Once succeeded, retry must be rejected
+    mark_payment_success(payment=retried, cf_payment_id="cf_pay_ok", payment_method="upi")
+    with pytest.raises(ValidationError, match="already been paid"):
+        retry_cashfree_payment(
+            cashfree_order_id=retried.cashfree_order_id,
+            return_url="https://krazy-deal-user.vercel.app/checkout?cf_order_id={order_id}",
+            client=MockRetryClient(),
         )
