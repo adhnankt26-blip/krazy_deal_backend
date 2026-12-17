@@ -68,6 +68,8 @@ class ProductListSerializer(serializers.ModelSerializer):
     discount_percentage = serializers.SerializerMethodField()
     average_rating = serializers.SerializerMethodField()
     review_count = serializers.SerializerMethodField()
+    available_quantity = serializers.SerializerMethodField()
+    in_stock = serializers.SerializerMethodField()
 
     class Meta:
         model = Product
@@ -84,6 +86,8 @@ class ProductListSerializer(serializers.ModelSerializer):
             "min_price",
             "mrp",
             "discount_percentage",
+            "available_quantity",
+            "in_stock",
             "is_featured",
             "is_trending",
             "is_bestseller",
@@ -139,6 +143,17 @@ class ProductListSerializer(serializers.ModelSerializer):
     def get_review_count(self, obj):
         return obj.reviews.filter(is_approved=True).count()
 
+    def get_available_quantity(self, obj):
+        total = 0
+        for v in self._active_variants(obj):
+            inv = getattr(v, "inventory", None)
+            if inv:
+                total += max(0, inv.available_quantity)
+        return total
+
+    def get_in_stock(self, obj):
+        return self.get_available_quantity(obj) > 0
+
 
 class ProductDetailSerializer(ProductListSerializer):
     images = ProductImageSerializer(many=True, read_only=True)
@@ -187,6 +202,8 @@ class ReviewSerializer(serializers.ModelSerializer):
 
 
 class AdminProductSerializer(serializers.ModelSerializer):
+    total_stock = serializers.SerializerMethodField()
+
     class Meta:
         model = Product
         fields = [
@@ -200,6 +217,7 @@ class AdminProductSerializer(serializers.ModelSerializer):
             "hsn_code",
             "gst_rate",
             "status",
+            "total_stock",
             "is_featured",
             "is_trending",
             "is_bestseller",
@@ -215,7 +233,15 @@ class AdminProductSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "created_at", "updated_at"]
+        read_only_fields = ["id", "total_stock", "created_at", "updated_at"]
+
+    def get_total_stock(self, obj):
+        total = 0
+        for v in obj.variants.all():
+            inv = getattr(v, "inventory", None)
+            if inv:
+                total += max(0, inv.available_quantity)
+        return total
 
     def validate(self, attrs):
         normal = attrs.get(
@@ -234,6 +260,10 @@ class AdminProductSerializer(serializers.ModelSerializer):
 
 
 class AdminProductVariantSerializer(serializers.ModelSerializer):
+    quantity_on_hand = serializers.SerializerMethodField()
+    reserved_quantity = serializers.SerializerMethodField()
+    available_quantity = serializers.SerializerMethodField()
+
     class Meta:
         model = ProductVariant
         fields = [
@@ -247,9 +277,24 @@ class AdminProductVariantSerializer(serializers.ModelSerializer):
             "discount_price",
             "weight_grams",
             "is_active",
+            "quantity_on_hand",
+            "reserved_quantity",
+            "available_quantity",
             "created_at",
         ]
-        read_only_fields = ["id", "created_at"]
+        read_only_fields = ["id", "quantity_on_hand", "reserved_quantity", "available_quantity", "created_at"]
+
+    def get_quantity_on_hand(self, obj):
+        inv = getattr(obj, "inventory", None)
+        return inv.quantity_on_hand if inv else 0
+
+    def get_reserved_quantity(self, obj):
+        inv = getattr(obj, "inventory", None)
+        return inv.reserved_quantity if inv else 0
+
+    def get_available_quantity(self, obj):
+        inv = getattr(obj, "inventory", None)
+        return inv.available_quantity if inv else 0
 
 
 class AdminProductImageSerializer(serializers.ModelSerializer):

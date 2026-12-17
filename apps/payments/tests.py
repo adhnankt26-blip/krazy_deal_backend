@@ -193,7 +193,7 @@ def test_verify_ownership_and_partial_refund_guards():
         def create_refund(self, **kwargs):
             return {"refund_id": kwargs["refund_id"], "refund_status": "SUCCESS"}
 
-    # Partial refund succeeds and keeps payment status SUCCESS
+    # Partial refund succeeds and transitions payment status to PARTIALLY_REFUNDED
     ref1 = initiate_refund(
         payment=payment,
         amount=Decimal("200.00"),
@@ -203,7 +203,8 @@ def test_verify_ownership_and_partial_refund_guards():
     )
     assert ref1.status == Refund.Status.SUCCESS
     payment.refresh_from_db()
-    assert payment.status == Payment.Status.SUCCESS
+    assert payment.status == Payment.Status.PARTIALLY_REFUNDED
+    assert payment.refund_status == "partially_refunded"
 
     # Exceeding remaining balance (300.00) is rejected
     with pytest.raises(ValidationError):
@@ -214,6 +215,19 @@ def test_verify_ownership_and_partial_refund_guards():
             actor=owner,
             client=MockCFClient(),
         )
+
+    # Remaining 300.00 refund transitions payment to REFUNDED
+    ref2 = initiate_refund(
+        payment=payment,
+        amount=Decimal("300.00"),
+        reason="Remaining refund",
+        actor=owner,
+        client=MockCFClient(),
+    )
+    assert ref2.status == Refund.Status.SUCCESS
+    payment.refresh_from_db()
+    assert payment.status == Payment.Status.REFUNDED
+    assert payment.refund_status == "refunded"
 
 
 @override_settings(
@@ -321,3 +335,115 @@ def test_retry_cashfree_payment_reuses_order_and_blocks_after_success():
             return_url="https://krazy-deal-user.vercel.app/checkout?cf_order_id={order_id}",
             client=MockRetryClient(),
         )
+
+
+@pytest.mark.django_db
+def test_admin_cashfree_settings_masks_secrets_and_enforces_rbac():
+    from apps.accounts.models import User as AccountUser
+    from apps.payments.models import PaymentGatewayConfig
+
+    customer = User.objects.create_user(
+        email="cust_cfg@krazydeal.in", password="StrongPassword!123", full_name="Customer"
+    )
+    admin = User.objects.create_superuser(
+        email="admin_cfg@krazydeal.in", password="StrongPassword!123", full_name="Admin"
+    )
+    assert admin.user_type == AccountUser.UserType.ADMIN
+
+    cust_client = APIClient()
+    cust_client.force_authenticate(user=customer)
+    res_forbidden = cust_client.get("/api/v1/admin/settings/payment-gateway/cashfree/")
+    assert res_forbidden.status_code == 403
+
+    admin_client = APIClient()
+    admin_client.force_authenticate(user=admin)
+    raw_secret = "cfsk_ma_test_super_secret_9876"
+    res_patch = admin_client.patch(
+        "/api/v1/admin/settings/payment-gateway/cashfree/",
+        {
+            "is_enabled": True,
+            "environment": "SANDBOX",
+            "app_id": "TEST_APP_ID_123",
+            "secret_key": raw_secret,
+        },
+        format="json",
+    )
+    assert res_patch.status_code == 200
+    body = res_patch.json()
+    assert body["app_id"] == "TEST_APP_ID_123"
+    assert body["has_secret_key"] is True
+    assert raw_secret not in json.dumps(body)
+    assert body["secret_key_masked"].endswith("9876")
+
+    cfg = PaymentGatewayConfig.objects.get(provider="cashfree")
+    assert cfg.encrypted_secret_key.startswith("enc_v1:")
+    assert cfg.get_secret_key() == raw_secret
+
+    # Public status endpoint never exposes credentials
+    pub_res = cust_client.get("/api/v1/payments/cashfree/status/")
+    assert pub_res.status_code == 200
+    pub_data = pub_res.json()
+    assert pub_data["is_enabled"] is True
+    assert pub_data["configured"] is True
+    assert raw_secret not in json.dumps(pub_data)
+    assert "TEST_APP_ID_123" not in json.dumps(pub_data)
+
+
+@pytest.mark.django_db
+@override_settings(CASHFREE_SECRET_KEY="alias_secret", CASHFREE_WEBHOOK_SECRET="alias_secret")
+def test_webhook_direct_alias_and_cancelled_status():
+    user = User.objects.create_user(
+        email="cancelbuyer@krazydeal.in", password="StrongPassword!123", full_name="Cancel Buyer"
+    )
+    order = Order.objects.create(
+        order_number="KD-TEST-CANCEL-001",
+        user=user,
+        subtotal=Decimal("250.00"),
+        grand_total=Decimal("250.00"),
+        shipping_address_snapshot={"city": "Delhi"},
+        billing_address_snapshot={"city": "Delhi"},
+    )
+    payment = Payment.objects.create(
+        order=order,
+        customer=user,
+        cashfree_order_id="cf_KD-TEST-CANCEL-001",
+        idempotency_key="idem_cancel_001",
+        amount=Decimal("250.00"),
+        currency="INR",
+        status=Payment.Status.PENDING,
+    )
+
+    now_ts = str(int(time.time()))
+    cancel_body = json.dumps(
+        {
+            "event_id": "evt_cancel_1",
+            "type": "PAYMENT_USER_DROPPED_WEBHOOK",
+            "data": {
+                "order": {"order_id": payment.cashfree_order_id, "order_amount": 250.00},
+                "payment": {"payment_status": "USER_DROPPED"},
+            },
+        }
+    ).encode("utf-8")
+    sig = _sign_webhook("alias_secret", now_ts, cancel_body)
+
+    client = APIClient()
+    res = client.post(
+        "/api/payments/cashfree/webhook",
+        data=cancel_body,
+        content_type="application/json",
+        HTTP_X_WEBHOOK_TIMESTAMP=now_ts,
+        HTTP_X_WEBHOOK_SIGNATURE=sig,
+    )
+    assert res.status_code == 200
+    assert res.json()["status"] == "processed"
+
+    payment.refresh_from_db()
+    order.refresh_from_db()
+    assert payment.status == Payment.Status.CANCELLED
+    assert order.status == Order.OrderStatus.CANCELLED
+
+    # Invalid transition from CANCELLED -> SUCCESS must be rejected
+    from apps.payments.services import validate_payment_transition
+
+    with pytest.raises(ValidationError):
+        validate_payment_transition(Payment.Status.CANCELLED, Payment.Status.SUCCESS)

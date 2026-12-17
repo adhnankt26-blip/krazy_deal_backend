@@ -7,6 +7,7 @@ from django.db.models import Sum
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
+from apps.accounts.services import log_audit_event
 from apps.inventory.models import StockMovement
 from apps.inventory.services import (
     commit_reserved_stock,
@@ -17,6 +18,49 @@ from apps.notifications.models import Notification
 from apps.orders.models import Order
 from apps.payments.cashfree import CashfreeClient
 from apps.payments.models import Payment, Refund, WebhookEvent
+
+ALLOWED_PAYMENT_TRANSITIONS: dict[str, set[str]] = {
+    Payment.Status.CREATED: {
+        Payment.Status.INITIATED,
+        Payment.Status.PENDING,
+        Payment.Status.SUCCESS,
+        Payment.Status.FAILED,
+        Payment.Status.CANCELLED,
+    },
+    Payment.Status.INITIATED: {
+        Payment.Status.PENDING,
+        Payment.Status.SUCCESS,
+        Payment.Status.FAILED,
+        Payment.Status.CANCELLED,
+    },
+    Payment.Status.PENDING: {
+        Payment.Status.SUCCESS,
+        Payment.Status.FAILED,
+        Payment.Status.CANCELLED,
+    },
+    Payment.Status.SUCCESS: {
+        Payment.Status.PARTIALLY_REFUNDED,
+        Payment.Status.REFUNDED,
+    },
+    Payment.Status.PARTIALLY_REFUNDED: {
+        Payment.Status.PARTIALLY_REFUNDED,
+        Payment.Status.REFUNDED,
+    },
+    Payment.Status.FAILED: set(),
+    Payment.Status.CANCELLED: set(),
+    Payment.Status.REFUNDED: set(),
+}
+
+
+def validate_payment_transition(current_status: str, target_status: str) -> None:
+    """Enforce valid backend payment status transitions."""
+    if current_status == target_status:
+        return
+    allowed = ALLOWED_PAYMENT_TRANSITIONS.get(current_status, set())
+    if target_status not in allowed:
+        raise ValidationError(
+            f"Invalid payment status transition from '{current_status}' to '{target_status}'."
+        )
 
 
 @transaction.atomic
@@ -47,7 +91,7 @@ def initiate_cashfree_payment(
         idempotency_key=idempotency_key,
     )
 
-    return Payment.objects.create(
+    payment = Payment.objects.create(
         order=order,
         customer=order.user,
         cashfree_order_id=cf_response.get("order_id", cf_order_id),
@@ -57,6 +101,14 @@ def initiate_cashfree_payment(
         currency="INR",
         status=Payment.Status.PENDING,
     )
+    log_audit_event(
+        actor=order.user,
+        action="payment.initiated",
+        target_model="Payment",
+        target_id=str(payment.id),
+        changes={"cashfree_order_id": payment.cashfree_order_id, "amount": str(payment.amount)},
+    )
+    return payment
 
 
 @transaction.atomic
@@ -70,9 +122,14 @@ def mark_payment_success(
 ) -> Payment:
     """Idempotently mark payment as SUCCESS, confirm order, and commit reserved stock."""
     payment = Payment.objects.select_for_update().select_related("order").get(pk=payment.pk)
-    if payment.status in (Payment.Status.SUCCESS, Payment.Status.REFUNDED):
+    if payment.status in (
+        Payment.Status.SUCCESS,
+        Payment.Status.PARTIALLY_REFUNDED,
+        Payment.Status.REFUNDED,
+    ):
         return payment
 
+    validate_payment_transition(payment.status, Payment.Status.SUCCESS)
     payment.status = Payment.Status.SUCCESS
     payment.cashfree_payment_id = cf_payment_id or payment.cashfree_payment_id
     if payment_method:
@@ -102,6 +159,17 @@ def mark_payment_success(
             message=f"Payment received for Order {order.order_number}.",
             metadata={"order_number": order.order_number},
         )
+        log_audit_event(
+            actor=order.user,
+            action="payment.success",
+            target_model="Payment",
+            target_id=str(payment.id),
+            changes={
+                "cashfree_order_id": payment.cashfree_order_id,
+                "cashfree_payment_id": payment.cashfree_payment_id,
+                "amount": str(payment.amount),
+            },
+        )
     return payment
 
 
@@ -109,9 +177,16 @@ def mark_payment_success(
 def mark_payment_failed(*, payment: Payment, raw_payload: dict | None = None) -> Payment:
     """Idempotently mark payment as FAILED and release reserved stock."""
     payment = Payment.objects.select_for_update().select_related("order").get(pk=payment.pk)
-    if payment.status in (Payment.Status.SUCCESS, Payment.Status.FAILED, Payment.Status.REFUNDED):
+    if payment.status in (
+        Payment.Status.SUCCESS,
+        Payment.Status.FAILED,
+        Payment.Status.CANCELLED,
+        Payment.Status.PARTIALLY_REFUNDED,
+        Payment.Status.REFUNDED,
+    ):
         return payment
 
+    validate_payment_transition(payment.status, Payment.Status.FAILED)
     payment.status = Payment.Status.FAILED
     if raw_payload:
         payment.raw_webhook_payload = raw_payload
@@ -131,6 +206,56 @@ def mark_payment_failed(*, payment: Payment, raw_payload: dict | None = None) ->
             reason=StockMovement.Reason.RELEASE,
             actor=order.user,
         )
+        log_audit_event(
+            actor=order.user,
+            action="payment.failed",
+            target_model="Payment",
+            target_id=str(payment.id),
+            changes={"cashfree_order_id": payment.cashfree_order_id},
+        )
+    return payment
+
+
+@transaction.atomic
+def mark_payment_cancelled(*, payment: Payment, raw_payload: dict | None = None) -> Payment:
+    """Idempotently mark payment as CANCELLED (user dropped) and release reserved stock."""
+    payment = Payment.objects.select_for_update().select_related("order").get(pk=payment.pk)
+    if payment.status in (
+        Payment.Status.SUCCESS,
+        Payment.Status.FAILED,
+        Payment.Status.CANCELLED,
+        Payment.Status.PARTIALLY_REFUNDED,
+        Payment.Status.REFUNDED,
+    ):
+        return payment
+
+    validate_payment_transition(payment.status, Payment.Status.CANCELLED)
+    payment.status = Payment.Status.CANCELLED
+    if raw_payload:
+        payment.raw_webhook_payload = raw_payload
+    payment.save()
+
+    order = Order.objects.select_for_update().get(pk=payment.order_id)
+    if order.payment_status == Order.PaymentStatus.PENDING:
+        order.payment_status = Order.PaymentStatus.FAILED
+        order.status = Order.OrderStatus.CANCELLED
+        order.cancellation_reason = "Payment cancelled"
+        order.save(update_fields=["payment_status", "status", "cancellation_reason", "updated_at"])
+
+        items = list(order.items.values_list("variant_id", "quantity"))
+        release_reserved_stock(
+            items=items,
+            reference_id=order.order_number,
+            reason=StockMovement.Reason.RELEASE,
+            actor=order.user,
+        )
+        log_audit_event(
+            actor=order.user,
+            action="payment.cancelled",
+            target_model="Payment",
+            target_id=str(payment.id),
+            changes={"cashfree_order_id": payment.cashfree_order_id},
+        )
     return payment
 
 
@@ -142,7 +267,11 @@ def verify_payment_with_cashfree(
     if not payment:
         raise ValidationError("Payment record not found.")
 
-    if payment.status in (Payment.Status.SUCCESS, Payment.Status.REFUNDED):
+    if payment.status in (
+        Payment.Status.SUCCESS,
+        Payment.Status.PARTIALLY_REFUNDED,
+        Payment.Status.REFUNDED,
+    ):
         return payment
 
     cf_client = client or CashfreeClient()
@@ -165,10 +294,14 @@ def verify_payment_with_cashfree(
                 raw_payload=p,
             )
 
-    if any(p.get("payment_status") in ("FAILED", "USER_DROPPED") for p in cf_payments):
-        failed_payload = next(
-            p for p in cf_payments if p.get("payment_status") in ("FAILED", "USER_DROPPED")
+    if any(p.get("payment_status") in ("USER_DROPPED", "CANCELLED") for p in cf_payments):
+        cancelled_payload = next(
+            p for p in cf_payments if p.get("payment_status") in ("USER_DROPPED", "CANCELLED")
         )
+        return mark_payment_cancelled(payment=payment, raw_payload=cancelled_payload)
+
+    if any(p.get("payment_status") == "FAILED" for p in cf_payments):
+        failed_payload = next(p for p in cf_payments if p.get("payment_status") == "FAILED")
         return mark_payment_failed(payment=payment, raw_payload=failed_payload)
 
     return payment
@@ -217,7 +350,7 @@ def retry_cashfree_payment(
                 return payment
 
     if order.status == Order.OrderStatus.CANCELLED:
-        if order.cancellation_reason != "Payment failed":
+        if order.cancellation_reason not in ("Payment failed", "Payment cancelled"):
             raise ValidationError("Cancelled orders cannot be retried.")
         items = list(order.items.values_list("variant_id", "quantity"))
         reserve_stock_for_items(items=items, reference_id=order.order_number, actor=order.user)
@@ -238,7 +371,7 @@ def retry_cashfree_payment(
         idempotency_key=idempotency_key,
     )
 
-    return Payment.objects.create(
+    payment = Payment.objects.create(
         order=order,
         customer=order.user,
         cashfree_order_id=cf_response.get("order_id", cf_order_id),
@@ -248,6 +381,14 @@ def retry_cashfree_payment(
         currency="INR",
         status=Payment.Status.PENDING,
     )
+    log_audit_event(
+        actor=order.user,
+        action="payment.initiated",
+        target_model="Payment",
+        target_id=str(payment.id),
+        changes={"cashfree_order_id": payment.cashfree_order_id, "amount": str(payment.amount)},
+    )
+    return payment
 
 
 @transaction.atomic
@@ -260,7 +401,7 @@ def initiate_refund(
     client: CashfreeClient | None = None,
 ) -> Refund:
     payment = Payment.objects.select_for_update().select_related("order").get(pk=payment.pk)
-    if payment.status != Payment.Status.SUCCESS:
+    if payment.status not in (Payment.Status.SUCCESS, Payment.Status.PARTIALLY_REFUNDED):
         raise ValidationError("Only successful payments can be refunded.")
     if amount <= Decimal("0.00") or amount > payment.amount:
         raise ValidationError("Invalid refund amount.")
@@ -317,10 +458,17 @@ def initiate_refund(
     )
 
     if already_refunded + amount >= payment.amount:
+        validate_payment_transition(payment.status, Payment.Status.REFUNDED)
         payment.status = Payment.Status.REFUNDED
-        payment.save(update_fields=["status", "updated_at"])
+        payment.refund_status = "refunded"
+        payment.save(update_fields=["status", "refund_status", "updated_at"])
         payment.order.payment_status = Order.PaymentStatus.REFUNDED
         payment.order.save(update_fields=["payment_status", "updated_at"])
+    elif refund_status in (Refund.Status.SUCCESS, Refund.Status.PENDING, Refund.Status.INITIATED):
+        validate_payment_transition(payment.status, Payment.Status.PARTIALLY_REFUNDED)
+        payment.status = Payment.Status.PARTIALLY_REFUNDED
+        payment.refund_status = "partially_refunded"
+        payment.save(update_fields=["status", "refund_status", "updated_at"])
 
     return refund
 
@@ -445,10 +593,12 @@ def process_cashfree_webhook(*, payload: dict, raw_body: bytes) -> str:
             transaction_reference=str(payment_info.get("bank_reference", "") or ""),
             raw_payload=payload,
         )
-    elif event_type in ("PAYMENT_FAILED_WEBHOOK", "PAYMENT_USER_DROPPED_WEBHOOK") or pay_status in (
-        "FAILED",
+    elif event_type == "PAYMENT_USER_DROPPED_WEBHOOK" or pay_status in (
         "USER_DROPPED",
+        "CANCELLED",
     ):
+        mark_payment_cancelled(payment=payment, raw_payload=payload)
+    elif event_type == "PAYMENT_FAILED_WEBHOOK" or pay_status == "FAILED":
         mark_payment_failed(payment=payment, raw_payload=payload)
 
     WebhookEvent.objects.create(

@@ -6,6 +6,15 @@ from urllib.parse import urlparse
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
+try:
+    from dotenv import load_dotenv
+
+    _root_env = BASE_DIR.parent / ".env"
+    if _root_env.exists():
+        load_dotenv(_root_env)
+except ImportError:
+    pass
+
 SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "unsafe-dev-key-change-in-production")
 DEBUG = os.environ.get("DJANGO_DEBUG", "False").lower() in ("true", "1", "yes")
 
@@ -163,6 +172,7 @@ REST_FRAMEWORK = {
         "register": "10/minute",
         "password_reset": "3/minute",
         "checkout": "10/minute",
+        "payment": "20/minute",
     },
     "COERCE_DECIMAL_TO_STRING": True,
 }

@@ -5,8 +5,12 @@ from django.urls import include, path, re_path
 from django.views.static import serve
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 
+from apps.payments.views import CashfreeWebhookView
+
 urlpatterns = [
     path("django-admin/", admin.site.urls),
+    path("api/payments/cashfree/webhook", CashfreeWebhookView.as_view(), name="cashfree-webhook-alias"),
+    path("api/payments/cashfree/webhook/", CashfreeWebhookView.as_view(), name="cashfree-webhook-alias-slash"),
     path("api/v1/", include("apps.core.urls")),
     path("api/v1/auth/", include("apps.accounts.urls")),
     path("api/v1/customers/", include("apps.customers.urls")),

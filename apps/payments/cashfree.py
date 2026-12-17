@@ -15,32 +15,86 @@ class CashfreeError(Exception):
 class CashfreeClient:
     """Server-side client for Cashfree Payment Gateway API."""
 
-    def __init__(self):
-        self.env = getattr(settings, "CASHFREE_ENV", "SANDBOX").upper()
+    def __init__(
+        self,
+        *,
+        env: str | None = None,
+        app_id: str | None = None,
+        secret_key: str | None = None,
+        webhook_secret: str | None = None,
+        is_enabled: bool | None = None,
+    ):
+        db_config = self._load_db_config()
+        db_has_creds = bool(
+            db_config and db_config.app_id and db_config.encrypted_secret_key
+        )
+        resolved_env = (
+            env
+            or (db_config.environment if db_has_creds and db_config.environment else None)
+            or getattr(settings, "CASHFREE_ENV", "SANDBOX")
+        ).strip().upper()
+        self.env = resolved_env
         self.base_url = (
             "https://api.cashfree.com/pg"
             if self.env == "PRODUCTION"
             else "https://sandbox.cashfree.com/pg"
         )
         self.api_version = getattr(settings, "CASHFREE_API_VERSION", "2025-01-01")
-        self.app_id = getattr(settings, "CASHFREE_APP_ID", "")
-        self.secret_key = getattr(settings, "CASHFREE_SECRET_KEY", "")
-        self.webhook_secret = getattr(settings, "CASHFREE_WEBHOOK_SECRET", "") or self.secret_key
+        self.is_enabled = (
+            is_enabled
+            if is_enabled is not None
+            else (db_config.is_enabled if db_config is not None else True)
+        )
+        self.app_id = (
+            app_id
+            if app_id is not None
+            else ((db_config.app_id if db_config else "") or getattr(settings, "CASHFREE_APP_ID", ""))
+        )
+        self.secret_key = (
+            secret_key
+            if secret_key is not None
+            else (
+                (db_config.get_secret_key() if db_config else "")
+                or getattr(settings, "CASHFREE_SECRET_KEY", "")
+            )
+        )
+        self.webhook_secret = (
+            webhook_secret
+            if webhook_secret is not None
+            else (
+                (db_config.get_webhook_secret() if db_config else "")
+                or getattr(settings, "CASHFREE_WEBHOOK_SECRET", "")
+                or self.secret_key
+            )
+        )
 
-    def _ensure_credentials(self):
+    @staticmethod
+    def _load_db_config():
+        try:
+            from apps.payments.models import PaymentGatewayConfig
+
+            return PaymentGatewayConfig.objects.filter(
+                provider=PaymentGatewayConfig.Provider.CASHFREE
+            ).first()
+        except Exception:
+            return None
+
+    def _ensure_credentials(self, *, require_enabled: bool = True):
+        if require_enabled and not self.is_enabled:
+            raise CashfreeError("Cashfree payment gateway is currently disabled.")
         if not self.app_id or not self.secret_key:
             raise CashfreeError("Cashfree credentials are not configured on the server.")
         if self.env == "PRODUCTION" and self.secret_key.startswith("cfsk_ma_test_"):
             raise CashfreeError(
-                "Cashfree environment mismatch: PRODUCTION mode cannot use sandbox credentials."
+                "Cashfree environment mismatch: PRODUCTION mode cannot use sandbox credentials (cfsk_ma_test_...). Switch Environment to SANDBOX or enter Production keys."
             )
         if self.env != "PRODUCTION" and self.secret_key.startswith("cfsk_ma_prod_"):
             raise CashfreeError(
-                "Cashfree environment mismatch: SANDBOX mode cannot use production credentials."
+                "Cashfree environment mismatch: SANDBOX mode cannot use production credentials (cfsk_ma_prod_...). Switch Environment to PRODUCTION or enter Sandbox test keys (cfsk_ma_test_...)."
             )
 
-    def _headers(self, idempotency_key: str | None = None) -> dict:
-        self._ensure_credentials()
+    def _headers(self, idempotency_key: str | None = None, *, require_enabled: bool = True) -> dict:
+        self._ensure_credentials(require_enabled=require_enabled)
         headers = {
             "x-client-id": self.app_id,
             "x-client-secret": self.secret_key,
@@ -50,6 +104,28 @@ class CashfreeClient:
         if idempotency_key:
             headers["x-idempotency-key"] = idempotency_key
         return headers
+
+    def test_connection(self) -> tuple[bool, str]:
+        """Verify Cashfree API credentials without exposing secrets."""
+        try:
+            headers = self._headers(require_enabled=False)
+        except CashfreeError as exc:
+            return False, str(exc)
+
+        try:
+            resp = requests.get(
+                f"{self.base_url}/orders/kd_healthcheck_probe_000",
+                headers=headers,
+                timeout=10,
+            )
+        except requests.RequestException:
+            return False, f"Unable to reach Cashfree {self.env} API endpoint."
+
+        if resp.status_code in (200, 404):
+            return True, f"Successfully authenticated with Cashfree {self.env} API."
+        if resp.status_code in (401, 403):
+            return False, f"Authentication failed (HTTP {resp.status_code}). Check App ID, Secret Key, and Environment."
+        return False, f"Cashfree {self.env} API returned HTTP {resp.status_code}."
 
     def create_order(
         self,
@@ -62,14 +138,19 @@ class CashfreeClient:
         return_url: str,
         idempotency_key: str,
     ) -> dict:
+        digits = "".join(ch for ch in (customer_phone or "") if ch.isdigit())
+        normalized_phone = digits[-10:] if len(digits) >= 10 else "9999999999"
+        normalized_order_id = "".join(
+            ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in order_id
+        )[:45]
         payload = {
-            "order_id": order_id,
-            "order_amount": float(order_amount),
+            "order_id": normalized_order_id,
+            "order_amount": round(float(order_amount), 2),
             "order_currency": "INR",
             "customer_details": {
                 "customer_id": customer_id,
-                "customer_email": customer_email,
-                "customer_phone": customer_phone or "9999999999",
+                "customer_email": customer_email or "customer@krazydeal.in",
+                "customer_phone": normalized_phone,
             },
             "order_meta": {
                 "return_url": return_url,

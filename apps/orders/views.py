@@ -27,7 +27,7 @@ from apps.orders.services import (
     preview_buy_now,
     request_order_return,
 )
-from apps.payments.cashfree import CashfreeError
+from apps.payments.cashfree import CashfreeClient, CashfreeError
 from apps.payments.services import initiate_cashfree_payment
 
 
@@ -117,7 +117,7 @@ class CheckoutCreateOrderView(APIView):
                     "payment_session_id": payment.payment_session_id,
                     "cashfree_env": (
                         "production"
-                        if getattr(settings, "CASHFREE_ENV", "SANDBOX").upper() == "PRODUCTION"
+                        if CashfreeClient().env == "PRODUCTION"
                         else "sandbox"
                     ),
                     "amount": str(payment.amount),
@@ -224,7 +224,7 @@ class BuyNowCreateOrderView(APIView):
                     "payment_session_id": payment.payment_session_id,
                     "cashfree_env": (
                         "production"
-                        if getattr(settings, "CASHFREE_ENV", "SANDBOX").upper() == "PRODUCTION"
+                        if CashfreeClient().env == "PRODUCTION"
                         else "sandbox"
                     ),
                     "amount": str(payment.amount),
