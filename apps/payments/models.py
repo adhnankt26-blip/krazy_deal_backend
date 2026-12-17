@@ -212,6 +212,7 @@ class PaymentGatewayConfig(TimeStampedUUIDModel):
     environment = models.CharField(
         max_length=16, choices=Environment.choices, default=Environment.SANDBOX
     )
+    api_version = models.CharField(max_length=20, default="2025-01-01")
     app_id = models.CharField(max_length=180, blank=True, default="")
     encrypted_secret_key = models.TextField(blank=True, default="")
     encrypted_webhook_secret = models.TextField(blank=True, default="")

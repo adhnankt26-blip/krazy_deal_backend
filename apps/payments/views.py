@@ -311,10 +311,16 @@ class AdminCashfreeSettingsView(APIView):
             else ("enabled" if config.is_enabled else "disabled")
         )
 
+        effective_env = (
+            config.environment
+            if (config.app_id and db_secret)
+            else getattr(settings, "CASHFREE_ENV", config.environment).strip().upper()
+        )
         return {
             "provider": config.provider,
             "is_enabled": config.is_enabled,
-            "environment": config.environment,
+            "environment": effective_env,
+            "api_version": config.api_version or getattr(settings, "CASHFREE_API_VERSION", "2025-01-01"),
             "app_id": effective_app_id,
             "app_id_source": "database" if config.app_id else ("environment" if env_app_id else "unconfigured"),
             "has_secret_key": bool(effective_secret),
@@ -364,6 +370,12 @@ class AdminCashfreeSettingsView(APIView):
             config.environment = env
             changed_fields.append("environment")
 
+        if "api_version" in data:
+            api_ver = str(data["api_version"] or "").strip()
+            if api_ver:
+                config.api_version = api_ver[:20]
+                changed_fields.append("api_version")
+
         if "app_id" in data:
             config.app_id = str(data["app_id"] or "").strip()
             changed_fields.append("app_id")
@@ -373,6 +385,19 @@ class AdminCashfreeSettingsView(APIView):
             if raw_secret and "•" not in raw_secret:
                 config.set_secret_key(raw_secret)
                 changed_fields.append("secret_key_updated")
+
+        # Validate environment matches secret key prefix before saving
+        effective_secret = config.get_secret_key() or getattr(settings, "CASHFREE_SECRET_KEY", "")
+        if config.environment == PaymentGatewayConfig.Environment.PRODUCTION and effective_secret.startswith("cfsk_ma_test_"):
+            return Response(
+                {"detail": "Cannot save PRODUCTION environment with a Sandbox secret key (cfsk_ma_test_...)."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if config.environment == PaymentGatewayConfig.Environment.SANDBOX and effective_secret.startswith("cfsk_ma_prod_"):
+            return Response(
+                {"detail": "Cannot save SANDBOX environment with a Production secret key (cfsk_ma_prod_...)."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         if "webhook_secret" in data:
             raw_wh = str(data["webhook_secret"] or "").strip()
@@ -416,11 +441,14 @@ class AdminCashfreeTestConnectionView(APIView):
             },
         )
         env = str(request.data.get("environment") or "").strip().upper() or None
+        api_version = str(request.data.get("api_version") or "").strip() or None
         app_id = str(request.data.get("app_id") or "").strip() or None
         raw_secret = str(request.data.get("secret_key") or "").strip()
         secret_key = raw_secret if (raw_secret and "•" not in raw_secret) else None
 
-        cf_client = CashfreeClient(env=env, app_id=app_id, secret_key=secret_key)
+        cf_client = CashfreeClient(
+            env=env, app_id=app_id, secret_key=secret_key, api_version=api_version
+        )
         ok, message = cf_client.test_connection()
 
         config.last_tested_at = timezone.now()

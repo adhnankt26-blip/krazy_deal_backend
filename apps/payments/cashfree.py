@@ -23,6 +23,7 @@ class CashfreeClient:
         secret_key: str | None = None,
         webhook_secret: str | None = None,
         is_enabled: bool | None = None,
+        api_version: str | None = None,
     ):
         db_config = self._load_db_config()
         db_has_creds = bool(
@@ -39,7 +40,11 @@ class CashfreeClient:
             if self.env == "PRODUCTION"
             else "https://sandbox.cashfree.com/pg"
         )
-        self.api_version = getattr(settings, "CASHFREE_API_VERSION", "2025-01-01")
+        self.api_version = (
+            api_version
+            or (db_config.api_version if db_config and db_config.api_version else None)
+            or getattr(settings, "CASHFREE_API_VERSION", "2025-01-01")
+        )
         self.is_enabled = (
             is_enabled
             if is_enabled is not None
@@ -122,10 +127,21 @@ class CashfreeClient:
             return False, f"Unable to reach Cashfree {self.env} API endpoint."
 
         if resp.status_code in (200, 404):
-            return True, f"Successfully authenticated with Cashfree {self.env} API."
+            return True, f"Successfully authenticated with Cashfree {self.env} API (v{self.api_version})."
+        err_msg = ""
+        try:
+            err_msg = str(resp.json().get("message", "")).strip()
+        except Exception:
+            err_msg = ""
         if resp.status_code in (401, 403):
-            return False, f"Authentication failed (HTTP {resp.status_code}). Check App ID, Secret Key, and Environment."
-        return False, f"Cashfree {self.env} API returned HTTP {resp.status_code}."
+            return False, (
+                f"Authentication failed (HTTP {resp.status_code})"
+                + (f": {err_msg}" if err_msg else ". Check App ID, Secret Key, and Environment.")
+            )
+        return False, (
+            f"Cashfree {self.env} API returned HTTP {resp.status_code}"
+            + (f": {err_msg}" if err_msg else ".")
+        )
 
     def create_order(
         self,
