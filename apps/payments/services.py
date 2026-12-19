@@ -1,6 +1,9 @@
 import hashlib
+import logging
 import uuid
 from decimal import Decimal
+
+logger = logging.getLogger(__name__)
 
 from django.db import transaction
 from django.db.models import Sum
@@ -16,6 +19,7 @@ from apps.inventory.services import (
 )
 from apps.notifications.models import Notification
 from apps.orders.models import Order
+from apps.orders.services import record_order_status_history
 from apps.payments.cashfree import CashfreeClient
 from apps.payments.models import Payment, Refund, WebhookEvent
 
@@ -143,10 +147,21 @@ def mark_payment_success(
 
     order = Order.objects.select_for_update().get(pk=payment.order_id)
     if order.payment_status != Order.PaymentStatus.PAID:
+        old_status = order.status
         order.payment_status = Order.PaymentStatus.PAID
         if order.status == Order.OrderStatus.PENDING:
             order.status = Order.OrderStatus.CONFIRMED
         order.save(update_fields=["payment_status", "status", "updated_at"])
+
+        if order.status != old_status:
+            record_order_status_history(
+                order=order,
+                previous_status=old_status,
+                new_status=order.status,
+                actor=order.user,
+                updated_by_label="System (Cashfree)",
+                notes=f"Payment verified ({payment.cashfree_payment_id or payment.cashfree_order_id})",
+            )
 
         items = list(order.items.values_list("variant_id", "quantity"))
         commit_reserved_stock(items=items, reference_id=order.order_number, actor=order.user)
@@ -194,10 +209,19 @@ def mark_payment_failed(*, payment: Payment, raw_payload: dict | None = None) ->
 
     order = Order.objects.select_for_update().get(pk=payment.order_id)
     if order.payment_status == Order.PaymentStatus.PENDING:
+        old_status = order.status
         order.payment_status = Order.PaymentStatus.FAILED
         order.status = Order.OrderStatus.CANCELLED
         order.cancellation_reason = "Payment failed"
         order.save(update_fields=["payment_status", "status", "cancellation_reason", "updated_at"])
+        record_order_status_history(
+            order=order,
+            previous_status=old_status,
+            new_status=Order.OrderStatus.CANCELLED,
+            actor=order.user,
+            updated_by_label="System (Cashfree)",
+            notes="Payment failed",
+        )
 
         items = list(order.items.values_list("variant_id", "quantity"))
         release_reserved_stock(
@@ -237,10 +261,19 @@ def mark_payment_cancelled(*, payment: Payment, raw_payload: dict | None = None)
 
     order = Order.objects.select_for_update().get(pk=payment.order_id)
     if order.payment_status == Order.PaymentStatus.PENDING:
+        old_status = order.status
         order.payment_status = Order.PaymentStatus.FAILED
         order.status = Order.OrderStatus.CANCELLED
         order.cancellation_reason = "Payment cancelled"
         order.save(update_fields=["payment_status", "status", "cancellation_reason", "updated_at"])
+        record_order_status_history(
+            order=order,
+            previous_status=old_status,
+            new_status=Order.OrderStatus.CANCELLED,
+            actor=order.user,
+            updated_by_label="System (Cashfree)",
+            notes="Payment cancelled by user",
+        )
 
         items = list(order.items.values_list("variant_id", "quantity"))
         release_reserved_stock(
@@ -298,12 +331,21 @@ def verify_payment_with_cashfree(
         cancelled_payload = next(
             p for p in cf_payments if p.get("payment_status") in ("USER_DROPPED", "CANCELLED")
         )
+        logger.info("Cashfree verify cancelled/dropped for order %s", cashfree_order_id)
         return mark_payment_cancelled(payment=payment, raw_payload=cancelled_payload)
 
-    if any(p.get("payment_status") == "FAILED" for p in cf_payments):
-        failed_payload = next(p for p in cf_payments if p.get("payment_status") == "FAILED")
+    terminal_fail = ("FAILED", "DECLINED", "TERMINATED", "EXPIRED", "VOID")
+    if any(p.get("payment_status") in terminal_fail for p in cf_payments):
+        failed_payload = next(
+            p for p in cf_payments if p.get("payment_status") in terminal_fail
+        )
+        logger.info("Cashfree verify failed for order %s", cashfree_order_id)
         return mark_payment_failed(payment=payment, raw_payload=failed_payload)
 
+    if payment.status in (Payment.Status.CREATED, Payment.Status.INITIATED):
+        payment.status = Payment.Status.PENDING
+        payment.save(update_fields=["status", "updated_at"])
+    logger.info("Cashfree verify pending for order %s", cashfree_order_id)
     return payment
 
 
@@ -597,8 +639,16 @@ def process_cashfree_webhook(*, payload: dict, raw_body: bytes) -> str:
         "USER_DROPPED",
         "CANCELLED",
     ):
+        logger.info("Cashfree webhook user dropped/cancelled: %s", cf_order_id)
         mark_payment_cancelled(payment=payment, raw_payload=payload)
-    elif event_type == "PAYMENT_FAILED_WEBHOOK" or pay_status == "FAILED":
+    elif event_type == "PAYMENT_FAILED_WEBHOOK" or pay_status in (
+        "FAILED",
+        "DECLINED",
+        "TERMINATED",
+        "EXPIRED",
+        "VOID",
+    ):
+        logger.info("Cashfree webhook payment failed (%s): %s", pay_status, cf_order_id)
         mark_payment_failed(payment=payment, raw_payload=payload)
 
     WebhookEvent.objects.create(

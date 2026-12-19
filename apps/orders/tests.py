@@ -233,3 +233,507 @@ def test_buy_now_direct_checkout_preserves_cart_and_gst_inclusive():
 
     buy_inv.refresh_from_db()
     assert buy_inv.quantity_on_hand == 4
+
+
+@pytest.mark.django_db
+def test_end_to_end_order_lifecycle_cashfree_admin_shipping_history_and_rbac(settings):
+    settings.CASHFREE_WEBHOOK_SECRET = "test-webhook-secret"
+    settings.SHIPROCKET_WEBHOOK_TOKEN = "sr-secret-token"
+
+    from apps.accounts.models import AdminProfile, Role
+    from apps.notifications.models import Notification
+    from apps.orders.models import OrderStatusHistory
+    from apps.shipping.models import Shipment
+
+    # 1. Setup admin, customer A, customer B, product
+    admin_user = User.objects.create_user(
+        email="orderadmin@krazydeal.in",
+        password="Password!123",
+        full_name="Order Admin",
+        user_type=User.UserType.ADMIN,
+        is_staff=True,
+    )
+    role = Role.objects.create(
+        name="OrderManager",
+        slug="order-manager",
+        description="Manage orders",
+        permissions=["orders.view", "orders.manage"],
+    )
+    AdminProfile.objects.create(user=admin_user, role=role)
+
+    customer = User.objects.create_user(
+        email="e2ecust@krazydeal.in",
+        password="Password!123",
+        full_name="E2E Customer",
+        phone="9876543211",
+    )
+    other_customer = User.objects.create_user(
+        email="other@krazydeal.in",
+        password="Password!123",
+        full_name="Other Customer",
+    )
+    addr = Address.objects.create(
+        user=customer,
+        full_name="E2E Customer",
+        phone="9876543211",
+        address_line_1="42 Residency Road",
+        city="Bengaluru",
+        state="Karnataka",
+        pincode="560025",
+    )
+    cat = Category.objects.create(name="Gadgets", slug="gadgets")
+    prod = Product.objects.create(
+        category=cat, name="Smart Speaker", slug="smart-speaker", gst_rate=Decimal("18.00"), status=Product.Status.ACTIVE
+    )
+    var = ProductVariant.objects.create(
+        product=prod, sku="SS-1", name="Black", selling_price=Decimal("1500.00")
+    )
+    inv = Inventory.objects.create(variant=var, quantity_on_hand=10)
+
+    cust_client = APIClient()
+    cust_client.force_authenticate(user=customer)
+    other_client = APIClient()
+    other_client.force_authenticate(user=other_customer)
+    admin_client = APIClient()
+    admin_client.force_authenticate(user=admin_user)
+
+    # Customer places order via Cashfree
+    assert cust_client.post(
+        reverse("cart-add-item"), {"variant_id": str(var.id), "quantity": 1}, format="json"
+    ).status_code == 201
+
+    with patch("apps.payments.services.CashfreeClient.create_order") as mock_cf:
+        mock_cf.return_value = {"payment_session_id": "sess_e2e_1"}
+        create_res = cust_client.post(
+            reverse("checkout-create-order"),
+            {"shipping_address_id": str(addr.id), "payment_method": "cashfree"},
+            format="json",
+        )
+    assert create_res.status_code == 201
+    order_id = create_res.data["order"]["id"]
+    order_num = create_res.data["order"]["order_number"]
+    cf_order_id = create_res.data["payment"]["cashfree_order_id"]
+
+    # Unpaid pending Cashfree order must NOT appear in Admin Orders & Shipping
+    admin_list = admin_client.get(reverse("admin-order-list"), {"search": "9876543211"})
+    assert admin_list.status_code == 200
+    assert len(admin_list.data["results"]) == 0
+
+    # Admin cannot manually confirm an unpaid Cashfree order; invoice is also blocked
+    assert admin_client.patch(
+        reverse("admin-order-status", args=[order_id]), {"status": "confirmed"}, format="json"
+    ).status_code == 400
+    assert cust_client.get(reverse("order-invoice", args=[order_num])).status_code == 400
+
+    # Security: Other customer cannot access or cancel; non-admin cannot update status
+    assert other_client.get(reverse("order-detail", args=[order_num])).status_code == 404
+    assert cust_client.patch(
+        reverse("admin-order-status", args=[order_id]), {"status": "processing"}, format="json"
+    ).status_code == 403
+
+    # 2. Cashfree verified webhook confirms payment -> Payment Confirmed
+    webhook_payload = {
+        "type": "PAYMENT_SUCCESS_WEBHOOK",
+        "event_id": "evt_e2e_paid_1",
+        "data": {
+            "order": {"order_id": cf_order_id, "order_amount": 1500.00, "order_currency": "INR"},
+            "payment": {"cf_payment_id": "cf_pay_e2e_1", "payment_status": "SUCCESS", "payment_amount": 1500.00, "payment_currency": "INR", "payment_group": "upi"},
+        },
+    }
+    raw = json.dumps(webhook_payload).encode("utf-8")
+    ts = str(int(time.time()))
+    sig = _sign_cashfree_webhook(settings.CASHFREE_WEBHOOK_SECRET, ts, raw)
+    wh_res = APIClient().post(
+        reverse("cashfree-webhook"),
+        data=raw,
+        content_type="application/json",
+        HTTP_X_WEBHOOK_SIGNATURE=sig,
+        HTTP_X_WEBHOOK_TIMESTAMP=ts,
+    )
+    assert wh_res.status_code == 200
+    assert wh_res.data["status"] == "processed"
+
+    # Duplicate webhook is idempotently ignored
+    wh_dup = APIClient().post(
+        reverse("cashfree-webhook"),
+        data=raw,
+        content_type="application/json",
+        HTTP_X_WEBHOOK_SIGNATURE=sig,
+        HTTP_X_WEBHOOK_TIMESTAMP=ts,
+    )
+    assert wh_dup.status_code == 200
+    assert wh_dup.data["status"] == "duplicate"
+
+    # Customer sees Payment Confirmed AND order now appears in Admin Orders & Shipping
+    my_orders = cust_client.get(reverse("order-list")).data["results"]
+    assert my_orders[0]["status"] == "confirmed"
+    assert my_orders[0]["payment_status"] == "paid"
+
+    admin_list_after = admin_client.get(reverse("admin-order-list"), {"search": "9876543211"})
+    assert admin_list_after.status_code == 200
+    assert len(admin_list_after.data["results"]) == 1
+    assert admin_list_after.data["results"][0]["order_number"] == order_num
+    assert admin_list_after.data["results"][0]["status"] == "confirmed"
+    assert admin_list_after.data["results"][0]["payment_status"] == "paid"
+
+    # 3 & 4. Admin updates status: processing -> packed
+    res_proc = admin_client.patch(
+        reverse("admin-order-status", args=[order_id]),
+        {"status": "processing", "notes": "Picked in warehouse"},
+        format="json",
+    )
+    assert res_proc.status_code == 200
+    assert res_proc.data["status"] == "processing"
+
+    res_pack = admin_client.patch(
+        reverse("admin-order-status", args=[order_id]),
+        {"status": "packed", "notes": "Bubble wrapped"},
+        format="json",
+    )
+    assert res_pack.status_code == 200
+    assert res_pack.data["status"] == "packed"
+
+    # 5. Admin adds courier/tracking & marks Shipped
+    ship_res = admin_client.post(
+        reverse("admin-create-shipment", args=[order_id]),
+        {
+            "courier_name": "Delhivery",
+            "tracking_id": "DLV998877",
+            "tracking_url": "https://www.delhivery.com/track/DLV998877",
+            "estimated_delivery_date": "2026-12-25",
+        },
+        format="json",
+    )
+    assert ship_res.status_code == 201
+    my_ord = cust_client.get(reverse("order-detail", args=[order_num])).data
+    assert my_ord["status"] == "shipped"
+    assert my_ord["shipment_info"]["tracking_id"] == "DLV998877"
+    assert str(my_ord["shipment_info"]["estimated_delivery_date"]) == "2026-12-25"
+
+    # 6. Shiprocket webhook moves order to Out for Delivery (and deduplicates)
+    sr_payload = {
+        "event_id": "sr_evt_ofd_1",
+        "awb": "DLV998877",
+        "current_status": "OUT FOR DELIVERY",
+        "current_location": "Bengaluru Hub",
+    }
+    sr_res = APIClient().post(
+        reverse("shiprocket-webhook"),
+        sr_payload,
+        format="json",
+        HTTP_X_API_KEY="sr-secret-token",
+    )
+    assert sr_res.status_code == 200
+    assert sr_res.data["status"] == "processed"
+    assert APIClient().post(
+        reverse("shiprocket-webhook"),
+        sr_payload,
+        format="json",
+        HTTP_X_API_KEY="sr-secret-token",
+    ).data["status"] == "duplicate"
+
+    my_ord = cust_client.get(reverse("order-detail", args=[order_num])).data
+    assert my_ord["status"] == "out_for_delivery"
+
+    # 7. Admin marks Delivered
+    deliv_res = admin_client.patch(
+        reverse("admin-order-status", args=[order_id]),
+        {"status": "delivered", "notes": "Signed by customer"},
+        format="json",
+    )
+    assert deliv_res.status_code == 200
+    assert deliv_res.data["status"] == "delivered"
+    shipment = Shipment.objects.get(order_id=order_id)
+    assert shipment.status == Shipment.Status.DELIVERED
+    assert shipment.delivered_at is not None
+
+    # Invalid transition guard: delivered -> pending is blocked
+    bad_res = admin_client.patch(
+        reverse("admin-order-status", args=[order_id]),
+        {"status": "pending"},
+        format="json",
+    )
+    assert bad_res.status_code == 400
+
+    # Return flow: Customer requests return -> Admin approves -> Returned -> Refunded
+    ret_req = cust_client.post(
+        reverse("order-return", args=[order_num]),
+        {"reason": "Damaged box"},
+        format="json",
+    )
+    assert ret_req.status_code == 200
+    assert ret_req.data["status"] == "return_requested"
+
+    assert admin_client.patch(
+        reverse("admin-order-status", args=[order_id]), {"status": "return_approved"}, format="json"
+    ).status_code == 200
+    assert admin_client.patch(
+        reverse("admin-order-status", args=[order_id]), {"status": "returned"}, format="json"
+    ).status_code == 200
+    inv.refresh_from_db()
+    assert inv.quantity_on_hand == 10  # Restored on returned
+
+    assert admin_client.patch(
+        reverse("admin-order-status", args=[order_id]), {"status": "refunded"}, format="json"
+    ).status_code == 200
+
+    # Immutable history preserved all transitions chronologically
+    history = list(OrderStatusHistory.objects.filter(order_id=order_id).values_list("new_status", flat=True))
+    assert history == [
+        "pending",
+        "confirmed",
+        "processing",
+        "packed",
+        "shipped",
+        "out_for_delivery",
+        "delivered",
+        "return_requested",
+        "return_approved",
+        "returned",
+        "refunded",
+    ]
+
+    # Notifications were generated for customer
+    notif_events = set(Notification.objects.filter(user=customer).values_list("event_type", flat=True))
+    assert {"payment.success", "order.processing", "order.packed", "order.shipped", "order.out_for_delivery", "order.delivered"}.issubset(notif_events)
+
+    # Admin Summary counts work
+    summary_res = admin_client.get(reverse("admin-order-summary"))
+    assert summary_res.status_code == 200
+    assert summary_res.data["total"] >= 1
+    assert summary_res.data["by_status"]["refunded"] >= 1
+
+
+@pytest.mark.django_db
+def test_cod_stays_payment_pending_and_failed_payment_cancels_order(settings):
+    settings.CASHFREE_WEBHOOK_SECRET = "test-webhook-secret"
+    customer = User.objects.create_user(
+        email="codcust@krazydeal.in", password="Password!123", full_name="COD User"
+    )
+    addr = Address.objects.create(
+        user=customer,
+        full_name="COD User",
+        phone="9876543212",
+        address_line_1="12 Indiranagar",
+        city="Bengaluru",
+        state="Karnataka",
+        pincode="560038",
+    )
+    cat = Category.objects.create(name="Audio", slug="audio")
+    prod = Product.objects.create(
+        category=cat, name="Earbuds", slug="earbuds", gst_rate=Decimal("18.00"), status=Product.Status.ACTIVE
+    )
+    var = ProductVariant.objects.create(
+        product=prod, sku="EB-1", name="White", selling_price=Decimal("999.00")
+    )
+    inv = Inventory.objects.create(variant=var, quantity_on_hand=5)
+
+    client = APIClient()
+    client.force_authenticate(user=customer)
+
+    # COD order -> confirmed, but payment_status MUST remain pending
+    cod_res = client.post(
+        reverse("checkout-buy-now-create-order"),
+        {"variant_id": str(var.id), "quantity": 1, "shipping_address_id": str(addr.id), "payment_method": "cod"},
+        format="json",
+    )
+    assert cod_res.status_code == 201
+    assert cod_res.data["order"]["status"] == "confirmed"
+    assert cod_res.data["order"]["payment_status"] == "pending"
+
+    # Cashfree failed payment -> payment_status=failed, status=cancelled, stock released
+    with patch("apps.payments.services.CashfreeClient.create_order") as mock_cf:
+        mock_cf.return_value = {"payment_session_id": "sess_fail_1"}
+        cf_res = client.post(
+            reverse("checkout-buy-now-create-order"),
+            {"variant_id": str(var.id), "quantity": 1, "shipping_address_id": str(addr.id), "payment_method": "cashfree"},
+            format="json",
+        )
+    assert cf_res.status_code == 201
+    cf_order_id = cf_res.data["payment"]["cashfree_order_id"]
+    fail_payload = {
+        "type": "PAYMENT_FAILED_WEBHOOK",
+        "event_id": "evt_fail_1",
+        "data": {
+            "order": {"order_id": cf_order_id},
+            "payment": {"payment_status": "FAILED"},
+        },
+    }
+    raw = json.dumps(fail_payload).encode("utf-8")
+    ts = str(int(time.time()))
+    sig = _sign_cashfree_webhook(settings.CASHFREE_WEBHOOK_SECRET, ts, raw)
+    assert APIClient().post(
+        reverse("cashfree-webhook"),
+        data=raw,
+        content_type="application/json",
+        HTTP_X_WEBHOOK_SIGNATURE=sig,
+        HTTP_X_WEBHOOK_TIMESTAMP=ts,
+    ).status_code == 200
+
+    ord_detail = client.get(reverse("order-detail", args=[cf_res.data["order"]["order_number"]])).data
+    assert ord_detail["status"] == "cancelled"
+    assert ord_detail["payment_status"] == "failed"
+    inv.refresh_from_db()
+    assert inv.reserved_quantity == 0
+    assert inv.quantity_on_hand == 4  # Only COD order committed 1 unit
+
+
+@pytest.mark.django_db
+def test_cashfree_pending_failed_retry_and_admin_visibility_guards(settings):
+    settings.CASHFREE_WEBHOOK_SECRET = "test-webhook-secret"
+    from apps.accounts.models import AdminProfile, Role
+
+    admin_user = User.objects.create_user(
+        email="payadmin@krazydeal.in",
+        password="Password!123",
+        full_name="Pay Admin",
+        user_type=User.UserType.ADMIN,
+        is_staff=True,
+    )
+    role = Role.objects.create(
+        name="PayOrderMgr",
+        slug="pay-order-mgr",
+        permissions=["orders.view", "orders.manage"],
+    )
+    AdminProfile.objects.create(user=admin_user, role=role)
+
+    customer = User.objects.create_user(
+        email="paycust@krazydeal.in", password="Password!123", full_name="Pay Customer"
+    )
+    addr = Address.objects.create(
+        user=customer,
+        full_name="Pay Customer",
+        phone="9876500001",
+        address_line_1="100 MG Road",
+        city="Bengaluru",
+        state="Karnataka",
+        pincode="560001",
+    )
+    cat = Category.objects.create(name="Peripherals", slug="peripherals")
+    prod = Product.objects.create(
+        category=cat, name="Mouse", slug="mouse", gst_rate=Decimal("18.00"), status=Product.Status.ACTIVE
+    )
+    var = ProductVariant.objects.create(
+        product=prod, sku="MS-1", name="Black", selling_price=Decimal("799.00")
+    )
+    Inventory.objects.create(variant=var, quantity_on_hand=5)
+
+    cust_client = APIClient()
+    cust_client.force_authenticate(user=customer)
+    admin_client = APIClient()
+    admin_client.force_authenticate(user=admin_user)
+
+    with patch("apps.payments.services.CashfreeClient.create_order") as mock_cf:
+        mock_cf.return_value = {"payment_session_id": "sess_pend_1"}
+        res = cust_client.post(
+            reverse("checkout-buy-now-create-order"),
+            {"variant_id": str(var.id), "quantity": 1, "shipping_address_id": str(addr.id), "payment_method": "cashfree"},
+            format="json",
+        )
+    assert res.status_code == 201
+    order_num = res.data["order"]["order_number"]
+    cf_order_id = res.data["payment"]["cashfree_order_id"]
+
+    # Pending payment verification -> stays pending, NOT visible in Admin Orders
+    with patch("apps.payments.services.CashfreeClient.fetch_order_payments") as mock_fetch:
+        mock_fetch.return_value = [{"payment_status": "PENDING"}]
+        ver_pend = cust_client.post(
+            reverse("cashfree-verify"), {"cashfree_order_id": cf_order_id}, format="json"
+        )
+    assert ver_pend.status_code == 200
+    assert ver_pend.data["status"] == "pending"
+    assert len(admin_client.get(reverse("admin-order-list"), {"search": order_num}).data["results"]) == 0
+
+    # Declined payment verification -> failed/cancelled, NOT visible in Admin Orders, invoice blocked
+    with patch("apps.payments.services.CashfreeClient.fetch_order_payments") as mock_fetch:
+        mock_fetch.return_value = [{"payment_status": "DECLINED"}]
+        ver_fail = cust_client.post(
+            reverse("cashfree-verify"), {"cashfree_order_id": cf_order_id}, format="json"
+        )
+    assert ver_fail.status_code == 200
+    assert ver_fail.data["status"] == "failed"
+    assert len(admin_client.get(reverse("admin-order-list"), {"search": order_num}).data["results"]) == 0
+    assert cust_client.get(reverse("order-invoice", args=[order_num])).status_code == 400
+
+    # Retry payment -> creates new Cashfree session on SAME order, verify SUCCESS -> visible in Admin Orders
+    with patch("apps.payments.services.CashfreeClient.create_order") as mock_cf:
+        mock_cf.return_value = {"payment_session_id": "sess_retry_2"}
+        retry_res = cust_client.post(
+            reverse("cashfree-retry"), {"cashfree_order_id": cf_order_id}, format="json"
+        )
+    assert retry_res.status_code == 200
+    new_cf_order_id = retry_res.data["cashfree_order_id"]
+
+    with patch("apps.payments.services.CashfreeClient.fetch_order_payments") as mock_fetch:
+        mock_fetch.return_value = [
+            {
+                "cf_payment_id": "cf_pay_retry_ok",
+                "payment_status": "SUCCESS",
+                "payment_amount": "799.00",
+                "payment_currency": "INR",
+                "payment_group": "card",
+            }
+        ]
+        ver_ok = cust_client.post(
+            reverse("cashfree-verify"), {"cashfree_order_id": new_cf_order_id}, format="json"
+        )
+    assert ver_ok.status_code == 200
+    assert ver_ok.data["status"] == "success"
+
+    assert Order.objects.filter(order_number=order_num).count() == 1
+    admin_rows = admin_client.get(reverse("admin-order-list"), {"search": order_num}).data["results"]
+    assert len(admin_rows) == 1
+    assert admin_rows[0]["status"] == "confirmed"
+    assert admin_rows[0]["payment_status"] == "paid"
+    assert admin_rows[0]["payment_method"] == "cashfree"
+
+    # COD order: payment_method="cod", payment_status="pending", status="confirmed", filterable by payment_method
+    cod_res = cust_client.post(
+        reverse("checkout-buy-now-create-order"),
+        {"variant_id": str(var.id), "quantity": 1, "shipping_address_id": str(addr.id), "payment_method": "cod"},
+        format="json",
+    )
+    assert cod_res.status_code == 201
+    cod_id = cod_res.data["order"]["id"]
+    assert cod_res.data["order"]["payment_method"] == "cod"
+    assert cod_res.data["order"]["payment_status"] == "pending"
+    assert cod_res.data["order"]["status"] == "confirmed"
+
+    cod_filtered = admin_client.get(reverse("admin-order-list"), {"payment_method": "cod"}).data["results"]
+    assert len(cod_filtered) == 1
+    assert cod_filtered[0]["id"] == cod_id
+
+    # Mark COD collected -> PAID; non-COD rejected with 400
+    assert admin_client.post(
+        reverse("admin-order-mark-cod-paid", args=[admin_rows[0]["id"]]), {}, format="json"
+    ).status_code == 400
+    cod_paid_res = admin_client.post(
+        reverse("admin-order-mark-cod-paid", args=[cod_id]), {"notes": "Cash received"}, format="json"
+    )
+    assert cod_paid_res.status_code == 200
+    assert cod_paid_res.data["payment_status"] == "paid"
+
+    # Admin Invoice Preview: returns full details, COD label, no duplicate GSTInvoice, enforces RBAC
+    from apps.orders.models import GSTInvoice
+
+    assert cust_client.get(reverse("admin-order-invoice", args=[cod_id])).status_code == 403
+    inv_res_1 = admin_client.get(reverse("admin-order-invoice", args=[cod_id]))
+    inv_res_2 = admin_client.get(reverse("admin-order-invoice", args=[cod_id]))
+    assert inv_res_1.status_code == 200
+    assert inv_res_2.status_code == 200
+    assert inv_res_1.data["invoice_number"] == inv_res_2.data["invoice_number"]
+    assert GSTInvoice.objects.filter(order_id=cod_id).count() == 1
+    assert inv_res_1.data["payment_method_label"] == "CASH ON DELIVERY (COD)"
+    assert inv_res_1.data["payment_details"]["payment_gateway"] is None
+    assert inv_res_1.data["payment_details"]["payment_status_label"] == "CASH COLLECTED"
+    assert inv_res_1.data["payment_status"] == "paid"
+    assert inv_res_1.data["customer"]["email"] == "paycust@krazydeal.in"
+    assert inv_res_1.data["shipping_address"]["pincode"] == "560001"
+    assert inv_res_1.data["items"][0]["sku"] == "MS-1"
+
+    # Prepaid Cashfree invoice shows PREPAID + Cashfree + transaction ID
+    cf_inv = admin_client.get(reverse("admin-order-invoice", args=[admin_rows[0]["id"]]))
+    assert cf_inv.status_code == 200
+    assert cf_inv.data["payment_details"]["payment_type"] == "PREPAID"
+    assert cf_inv.data["payment_details"]["payment_gateway"] == "Cashfree"
+    assert cf_inv.data["payment_details"]["transaction_id"] == "cf_pay_retry_ok"

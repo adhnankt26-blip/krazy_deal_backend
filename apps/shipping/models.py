@@ -24,6 +24,7 @@ class Shipment(TimeStampedUUIDModel):
         max_length=30, choices=Status.choices, default=Status.PENDING, db_index=True
     )
     shipped_at = models.DateTimeField(null=True, blank=True)
+    estimated_delivery_date = models.DateField(null=True, blank=True)
     delivered_at = models.DateTimeField(null=True, blank=True)
 
     def __str__(self):
@@ -46,3 +47,17 @@ class TrackingEvent(TimeStampedUUIDModel):
 
     def __str__(self):
         return f"{self.shipment.tracking_id}: {self.status}"
+
+
+class ShippingWebhookEvent(TimeStampedUUIDModel):
+    """Idempotency log for inbound courier/Shiprocket webhook events."""
+
+    event_id = models.CharField(max_length=120, unique=True, db_index=True)
+    provider = models.CharField(max_length=40, default="shiprocket")
+    event_type = models.CharField(max_length=80, blank=True)
+    tracking_id = models.CharField(max_length=120, blank=True)
+    payload = models.JSONField(default=dict)
+    processed_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"{self.provider}:{self.event_id}"

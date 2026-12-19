@@ -12,13 +12,17 @@ class Order(TimeStampedUUIDModel):
 
     class OrderStatus(models.TextChoices):
         PENDING = "pending", "Pending Payment"
-        CONFIRMED = "confirmed", "Confirmed"
+        CONFIRMED = "confirmed", "Payment Confirmed"
         PROCESSING = "processing", "Processing"
         PACKED = "packed", "Packed"
         SHIPPED = "shipped", "Shipped"
+        OUT_FOR_DELIVERY = "out_for_delivery", "Out for Delivery"
         DELIVERED = "delivered", "Delivered"
         CANCELLED = "cancelled", "Cancelled"
+        RETURN_REQUESTED = "return_requested", "Return Requested"
+        RETURN_APPROVED = "return_approved", "Return Approved"
         RETURNED = "returned", "Returned"
+        REFUNDED = "refunded", "Refunded"
 
     class PaymentStatus(models.TextChoices):
         PENDING = "pending", "Pending"
@@ -26,12 +30,22 @@ class Order(TimeStampedUUIDModel):
         FAILED = "failed", "Failed"
         REFUNDED = "refunded", "Refunded"
 
+    class PaymentMethod(models.TextChoices):
+        CASHFREE = "cashfree", "Online Payment (Cashfree)"
+        COD = "cod", "Cash on Delivery"
+
     order_number = models.CharField(max_length=40, unique=True, db_index=True)
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="orders"
     )
     status = models.CharField(
         max_length=20, choices=OrderStatus.choices, default=OrderStatus.PENDING, db_index=True
+    )
+    payment_method = models.CharField(
+        max_length=20,
+        choices=PaymentMethod.choices,
+        default=PaymentMethod.CASHFREE,
+        db_index=True,
     )
     payment_status = models.CharField(
         max_length=20, choices=PaymentStatus.choices, default=PaymentStatus.PENDING, db_index=True
@@ -97,3 +111,31 @@ class GSTInvoice(TimeStampedUUIDModel):
 
     def __str__(self):
         return self.invoice_number
+
+
+class OrderStatusHistory(TimeStampedUUIDModel):
+    """Immutable audit trail of every status transition for an Order."""
+
+    order = models.ForeignKey(
+        Order, on_delete=models.CASCADE, related_name="status_history"
+    )
+    previous_status = models.CharField(max_length=30, blank=True)
+    new_status = models.CharField(max_length=30, db_index=True)
+    changed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="order_status_changes",
+    )
+    updated_by_label = models.CharField(max_length=120, default="System")
+    notes = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["created_at"]
+        indexes = [
+            models.Index(fields=["order", "created_at"]),
+        ]
+
+    def __str__(self):
+        return f"{self.order.order_number}: {self.previous_status or 'NEW'} -> {self.new_status}"

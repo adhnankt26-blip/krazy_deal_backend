@@ -1,19 +1,21 @@
 import csv
+import json
+import time
 
 from django.conf import settings
-from django.http import HttpResponse
+from django.db.models import Count, Max, Q
+from django.http import HttpResponse, StreamingHttpResponse
 from django.shortcuts import get_object_or_404
+from django.utils.dateparse import parse_date
 from rest_framework import generics, status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.accounts.permissions import require_admin_permission
-from apps.accounts.services import log_audit_event
 from apps.customers.models import Address
 from apps.inventory.services import commit_reserved_stock
-from apps.notifications.models import Notification
-from apps.orders.models import Order
+from apps.orders.models import Order, OrderStatusHistory
 from apps.orders.serializers import (
     BuyNowCreateOrderSerializer,
     BuyNowPreviewSerializer,
@@ -24,8 +26,10 @@ from apps.orders.services import (
     cancel_order,
     create_buy_now_order,
     create_order_from_cart,
+    mark_cod_order_paid,
     preview_buy_now,
     request_order_return,
+    transition_order_status,
 )
 from apps.payments.cashfree import CashfreeClient, CashfreeError
 from apps.payments.services import initiate_cashfree_payment
@@ -85,20 +89,18 @@ class CheckoutCreateOrderView(APIView):
             billing_address=billing_snap,
             customer_note=note,
             delivery_type=delivery_type,
+            payment_method=payment_method,
         )
 
         if payment_method == "cod":
-            order.status = Order.OrderStatus.CONFIRMED
-            order.save(update_fields=["status", "updated_at"])
             items = list(order.items.values_list("variant_id", "quantity"))
             commit_reserved_stock(items=items, reference_id=order.order_number, actor=request.user)
-            Notification.objects.create(
-                user=request.user,
-                channel=Notification.Channel.IN_APP,
-                event_type="order.cod_confirmed",
-                title="Order Confirmed (COD)",
-                message=f"Cash on Delivery order {order.order_number} confirmed.",
-                metadata={"order_number": order.order_number},
+            order = transition_order_status(
+                order=order,
+                new_status=Order.OrderStatus.CONFIRMED,
+                actor=request.user,
+                updated_by_label="System (COD)",
+                notes="Cash on Delivery confirmed (payment pending collection)",
             )
             return Response(
                 {"order": OrderSerializer(order).data, "payment": {"method": "cod"}},
@@ -192,20 +194,18 @@ class BuyNowCreateOrderView(APIView):
             customer_note=note,
             coupon_code=data.get("coupon_code", ""),
             delivery_type=delivery_type,
+            payment_method=payment_method,
         )
 
         if payment_method == "cod":
-            order.status = Order.OrderStatus.CONFIRMED
-            order.save(update_fields=["status", "updated_at"])
             items = list(order.items.values_list("variant_id", "quantity"))
             commit_reserved_stock(items=items, reference_id=order.order_number, actor=request.user)
-            Notification.objects.create(
-                user=request.user,
-                channel=Notification.Channel.IN_APP,
-                event_type="order.cod_confirmed",
-                title="Order Confirmed (COD)",
-                message=f"Cash on Delivery order {order.order_number} confirmed.",
-                metadata={"order_number": order.order_number},
+            order = transition_order_status(
+                order=order,
+                new_status=Order.OrderStatus.CONFIRMED,
+                actor=request.user,
+                updated_by_label="System (COD)",
+                notes="Cash on Delivery confirmed (payment pending collection)",
             )
             return Response(
                 {"order": OrderSerializer(order).data, "payment": {"method": "cod"}},
@@ -246,8 +246,8 @@ class CustomerOrderListView(generics.ListAPIView):
     def get_queryset(self):
         return (
             Order.objects.filter(user=self.request.user)
-            .select_related("shipment")
-            .prefetch_related("items")
+            .select_related("shipment", "user")
+            .prefetch_related("items", "status_history", "refunds", "payments")
             .order_by("-created_at")
         )
 
@@ -258,7 +258,11 @@ class CustomerOrderDetailView(generics.RetrieveAPIView):
     lookup_field = "order_number"
 
     def get_queryset(self):
-        return Order.objects.filter(user=self.request.user).prefetch_related("items")
+        return (
+            Order.objects.filter(user=self.request.user)
+            .select_related("shipment", "user")
+            .prefetch_related("items", "status_history", "refunds", "payments")
+        )
 
 
 class CustomerOrderCancelView(APIView):
@@ -281,25 +285,66 @@ class CustomerOrderReturnView(APIView):
         return Response(OrderSerializer(updated).data)
 
 
+def verified_admin_orders_queryset(qs=None):
+    """Return only verified paid/refunded orders or confirmed COD orders for Admin Orders & Shipping."""
+    base = qs if qs is not None else Order.objects.all()
+    return base.filter(
+        Q(payment_status__in=[Order.PaymentStatus.PAID, Order.PaymentStatus.REFUNDED])
+        | (
+            (
+                Q(payment_method=Order.PaymentMethod.COD)
+                | Q(customer_note__icontains="[Payment: Cash on Delivery]")
+            )
+            & ~Q(status=Order.OrderStatus.PENDING)
+        )
+    )
+
+
 class AdminOrderListView(generics.ListAPIView):
     serializer_class = OrderSerializer
     permission_classes = [require_admin_permission("orders.view")]
-    filterset_fields = ["status", "payment_status"]
+    filterset_fields = ["status", "payment_status", "payment_method"]
     search_fields = ["order_number", "user__email", "user__phone", "user__full_name"]
 
     def get_queryset(self):
-        qs = (
+        qs = verified_admin_orders_queryset(
             Order.objects.select_related("user", "shipment")
-            .prefetch_related("items")
+            .prefetch_related("items", "status_history", "refunds", "payments")
             .order_by("-created_at")
         )
         start_date = self.request.query_params.get("start_date")
         end_date = self.request.query_params.get("end_date")
+        shipping_status = self.request.query_params.get("shipping_status")
         if start_date:
             qs = qs.filter(created_at__date__gte=start_date)
         if end_date:
             qs = qs.filter(created_at__date__lte=end_date)
+        if shipping_status == "unassigned":
+            qs = qs.filter(shipment__isnull=True)
+        elif shipping_status:
+            qs = qs.filter(shipment__status=shipping_status)
         return qs
+
+
+class AdminOrderSummaryView(APIView):
+    permission_classes = [require_admin_permission("orders.view")]
+
+    def get(self, request):
+        base_qs = verified_admin_orders_queryset()
+        counts_qs = base_qs.values("status").annotate(count=Count("id"))
+        by_status = {choice: 0 for choice, _ in Order.OrderStatus.choices}
+        total = 0
+        for row in counts_qs:
+            by_status[row["status"]] = row["count"]
+            total += row["count"]
+        payment_pending = base_qs.filter(payment_status=Order.PaymentStatus.PENDING).count()
+        return Response(
+            {
+                "total": total,
+                "payment_pending": payment_pending,
+                "by_status": by_status,
+            }
+        )
 
 
 class AdminOrderStatusUpdateView(APIView):
@@ -310,33 +355,115 @@ class AdminOrderStatusUpdateView(APIView):
         new_status = request.data.get("status")
         if new_status not in dict(Order.OrderStatus.choices):
             return Response({"detail": "Invalid order status."}, status=status.HTTP_400_BAD_REQUEST)
-        old_status = order.status
-        if new_status == Order.OrderStatus.CANCELLED:
-            order = cancel_order(
-                order=order,
-                reason=request.data.get("reason", "Cancelled by admin"),
-                actor=request.user,
-            )
-        else:
-            order.status = new_status
-            order.save(update_fields=["status", "updated_at"])
 
-        log_audit_event(
+        notes = str(request.data.get("notes") or request.data.get("reason") or "").strip()
+        shipping_data = None
+        if new_status == Order.OrderStatus.SHIPPED and request.data.get("courier_name") and request.data.get("tracking_id"):
+            est_raw = request.data.get("estimated_delivery_date")
+            est_date = parse_date(str(est_raw)) if est_raw else None
+            shipping_data = {
+                "courier_name": request.data.get("courier_name"),
+                "tracking_id": request.data.get("tracking_id"),
+                "tracking_url": request.data.get("tracking_url", ""),
+                "shipped_at": request.data.get("shipped_at") or None,
+                "estimated_delivery_date": est_date,
+            }
+
+        actor_name = getattr(request.user, "full_name", "") or getattr(request.user, "email", "Admin")
+        order = transition_order_status(
+            order=order,
+            new_status=new_status,
             actor=request.user,
-            action="order.status_updated",
-            target_model="Order",
-            target_id=str(order.id),
-            changes={"from": old_status, "to": new_status},
+            updated_by_label=f"Admin ({actor_name})",
+            notes=notes,
             request=request,
+            shipping_data=shipping_data,
+        )
+        order = (
+            Order.objects.select_related("user", "shipment")
+            .prefetch_related("items", "status_history", "refunds", "payments")
+            .get(pk=order.pk)
         )
         return Response(OrderSerializer(order).data)
+
+
+class AdminOrderMarkCODPaidView(APIView):
+    permission_classes = [require_admin_permission("orders.manage")]
+
+    def post(self, request, pk):
+        order = get_object_or_404(Order, pk=pk)
+        notes = str(request.data.get("notes") or "").strip()
+        order = mark_cod_order_paid(
+            order=order,
+            actor=request.user,
+            notes=notes,
+            request=request,
+        )
+        order = (
+            Order.objects.select_related("user", "shipment")
+            .prefetch_related("items", "status_history", "refunds", "payments")
+            .get(pk=order.pk)
+        )
+        return Response(OrderSerializer(order).data)
+
+
+def _order_sync_signature(qs) -> str:
+    agg = qs.aggregate(max_updated=Max("updated_at"), total=Count("id"))
+    max_ts = agg["max_updated"].isoformat() if agg["max_updated"] else ""
+    hist_count = OrderStatusHistory.objects.filter(order__in=qs).count()
+    return f"{agg['total']}:{hist_count}:{max_ts}"
+
+
+def _sse_stream(queryset_fn, max_seconds: int = 50):
+    last_sig = _order_sync_signature(queryset_fn())
+    yield f"event: connected\ndata: {json.dumps({'signature': last_sig})}\n\n"
+    start = time.monotonic()
+    last_ping = start
+    while time.monotonic() - start < max_seconds:
+        time.sleep(1.5)
+        current_sig = _order_sync_signature(queryset_fn())
+        if current_sig != last_sig:
+            last_sig = current_sig
+            yield f"event: order_update\ndata: {json.dumps({'signature': current_sig})}\n\n"
+        elif time.monotonic() - last_ping >= 15:
+            last_ping = time.monotonic()
+            yield ": keepalive\n\n"
+
+
+class CustomerOrderStreamView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        user_id = request.user.id
+        response = StreamingHttpResponse(
+            _sse_stream(lambda: Order.objects.filter(user_id=user_id)),
+            content_type="text/event-stream",
+        )
+        response["Cache-Control"] = "no-cache"
+        response["X-Accel-Buffering"] = "no"
+        return response
+
+
+class AdminOrderStreamView(APIView):
+    permission_classes = [require_admin_permission("orders.view")]
+
+    def get(self, request):
+        response = StreamingHttpResponse(
+            _sse_stream(lambda: verified_admin_orders_queryset()),
+            content_type="text/event-stream",
+        )
+        response["Cache-Control"] = "no-cache"
+        response["X-Accel-Buffering"] = "no"
+        return response
 
 
 class AdminOrderExportCSVView(APIView):
     permission_classes = [require_admin_permission("orders.view")]
 
     def get(self, request):
-        qs = Order.objects.select_related("user", "shipment").order_by("-created_at")
+        qs = verified_admin_orders_queryset(
+            Order.objects.select_related("user", "shipment").order_by("-created_at")
+        )
         start_date = request.query_params.get("start_date")
         end_date = request.query_params.get("end_date")
         status_filter = request.query_params.get("status")

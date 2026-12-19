@@ -1,6 +1,6 @@
 from rest_framework import serializers
 
-from apps.orders.models import Order, OrderItem
+from apps.orders.models import Order, OrderItem, OrderStatusHistory
 
 
 class OrderItemSerializer(serializers.ModelSerializer):
@@ -20,11 +20,27 @@ class OrderItemSerializer(serializers.ModelSerializer):
         ]
 
 
+class OrderStatusHistorySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = OrderStatusHistory
+        fields = [
+            "id",
+            "previous_status",
+            "new_status",
+            "updated_by_label",
+            "notes",
+            "created_at",
+        ]
+
+
 class OrderSerializer(serializers.ModelSerializer):
     items = OrderItemSerializer(many=True, read_only=True)
+    status_history = OrderStatusHistorySerializer(many=True, read_only=True)
     customer_email = serializers.EmailField(source="user.email", read_only=True)
     customer_name = serializers.CharField(source="user.full_name", read_only=True)
+    customer_phone = serializers.SerializerMethodField()
     shipment_info = serializers.SerializerMethodField()
+    payment_info = serializers.SerializerMethodField()
     refunds = serializers.SerializerMethodField()
 
     class Meta:
@@ -34,7 +50,9 @@ class OrderSerializer(serializers.ModelSerializer):
             "order_number",
             "customer_email",
             "customer_name",
+            "customer_phone",
             "status",
+            "payment_method",
             "payment_status",
             "coupon_code_snapshot",
             "subtotal",
@@ -50,11 +68,19 @@ class OrderSerializer(serializers.ModelSerializer):
             "customer_note",
             "cancellation_reason",
             "shipment_info",
+            "payment_info",
+            "status_history",
             "refunds",
             "items",
             "created_at",
             "updated_at",
         ]
+
+    def get_customer_phone(self, obj):
+        if getattr(obj.user, "phone", None):
+            return obj.user.phone
+        snap = obj.shipping_address_snapshot or {}
+        return snap.get("phone", "")
 
     def get_refunds(self, obj):
         return [
@@ -80,6 +106,26 @@ class OrderSerializer(serializers.ModelSerializer):
             "tracking_id": shipment.tracking_id,
             "tracking_url": shipment.tracking_url,
             "status": shipment.status,
+            "shipped_at": shipment.shipped_at,
+            "estimated_delivery_date": shipment.estimated_delivery_date,
+            "delivered_at": shipment.delivered_at,
+        }
+
+    def get_payment_info(self, obj):
+        payments = list(obj.payments.all())
+        if not payments:
+            return None
+        chosen = next(
+            (p for p in payments if p.status in ("success", "partially_refunded", "refunded")),
+            payments[0],
+        )
+        return {
+            "cashfree_order_id": chosen.cashfree_order_id,
+            "cashfree_payment_id": chosen.cashfree_payment_id,
+            "transaction_reference": chosen.transaction_reference,
+            "payment_method": chosen.payment_method,
+            "status": chosen.status,
+            "verified_at": chosen.verified_at,
         }
 
 
