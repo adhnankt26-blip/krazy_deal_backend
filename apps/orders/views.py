@@ -247,7 +247,7 @@ class CustomerOrderListView(generics.ListAPIView):
         return (
             Order.objects.filter(user=self.request.user)
             .select_related("shipment", "user")
-            .prefetch_related("items", "status_history", "refunds", "payments")
+            .prefetch_related("items", "status_history", "refunds", "payments", "refund_requests__refund")
             .order_by("-created_at")
         )
 
@@ -261,7 +261,7 @@ class CustomerOrderDetailView(generics.RetrieveAPIView):
         return (
             Order.objects.filter(user=self.request.user)
             .select_related("shipment", "user")
-            .prefetch_related("items", "status_history", "refunds", "payments")
+            .prefetch_related("items", "status_history", "refunds", "payments", "refund_requests__refund")
         )
 
 
@@ -309,7 +309,7 @@ class AdminOrderListView(generics.ListAPIView):
     def get_queryset(self):
         qs = verified_admin_orders_queryset(
             Order.objects.select_related("user", "shipment")
-            .prefetch_related("items", "status_history", "refunds", "payments")
+            .prefetch_related("items", "status_history", "refunds", "payments", "refund_requests__refund")
             .order_by("-created_at")
         )
         start_date = self.request.query_params.get("start_date")
@@ -381,7 +381,7 @@ class AdminOrderStatusUpdateView(APIView):
         )
         order = (
             Order.objects.select_related("user", "shipment")
-            .prefetch_related("items", "status_history", "refunds", "payments")
+            .prefetch_related("items", "status_history", "refunds", "payments", "refund_requests__refund")
             .get(pk=order.pk)
         )
         return Response(OrderSerializer(order).data)
@@ -401,7 +401,7 @@ class AdminOrderMarkCODPaidView(APIView):
         )
         order = (
             Order.objects.select_related("user", "shipment")
-            .prefetch_related("items", "status_history", "refunds", "payments")
+            .prefetch_related("items", "status_history", "refunds", "payments", "refund_requests__refund")
             .get(pk=order.pk)
         )
         return Response(OrderSerializer(order).data)

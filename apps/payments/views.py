@@ -2,6 +2,7 @@ import json
 from decimal import Decimal
 
 from django.conf import settings
+from django.db.models import Q, Sum
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, serializers, status
@@ -11,8 +12,17 @@ from rest_framework.views import APIView
 
 from apps.accounts.permissions import require_admin_permission
 from apps.accounts.services import log_audit_event
+from apps.orders.models import Order
+from apps.orders.services import transition_order_status
 from apps.payments.cashfree import CashfreeClient, CashfreeError
-from apps.payments.models import Payment, PaymentGatewayConfig, Refund, WebhookEvent, mask_secret
+from apps.payments.models import (
+    Payment,
+    PaymentGatewayConfig,
+    Refund,
+    RefundRequest,
+    WebhookEvent,
+    mask_secret,
+)
 from apps.payments.services import (
     initiate_refund,
     process_cashfree_webhook,
@@ -257,8 +267,334 @@ class AdminRefundVerifyView(APIView):
 
     def post(self, request, pk):
         refund = get_object_or_404(Refund.objects.select_related("payment"), pk=pk)
-        updated = sync_refund_status_with_cashfree(refund=refund)
+        updated = sync_refund_status_with_cashfree(refund=refund, actor=request.user)
         return Response(RefundSerializer(updated).data)
+
+
+class RefundRequestSerializer(serializers.ModelSerializer):
+    order_number = serializers.CharField(source="order.order_number", read_only=True)
+    order_status = serializers.CharField(source="order.status", read_only=True)
+    order_payment_status = serializers.CharField(source="order.payment_status", read_only=True)
+    customer_name = serializers.SerializerMethodField()
+    customer_email = serializers.EmailField(source="order.user.email", read_only=True)
+    customer_phone = serializers.SerializerMethodField()
+    items = serializers.SerializerMethodField()
+    original_payment_amount = serializers.DecimalField(
+        source="payment.amount", max_digits=12, decimal_places=2, read_only=True
+    )
+    refundable_balance = serializers.SerializerMethodField()
+    payment_method = serializers.CharField(source="payment.payment_method", read_only=True)
+    cashfree_order_id = serializers.CharField(source="payment.cashfree_order_id", read_only=True)
+    cashfree_payment_id = serializers.CharField(source="payment.cashfree_payment_id", read_only=True)
+    refund_id = serializers.UUIDField(source="refund.id", read_only=True, allow_null=True)
+    cashfree_refund_id = serializers.CharField(
+        source="refund.cashfree_refund_id", read_only=True, allow_null=True
+    )
+    refund_status = serializers.CharField(source="refund.status", read_only=True, allow_null=True)
+    refund_processed_at = serializers.DateTimeField(
+        source="refund.processed_at", read_only=True, allow_null=True
+    )
+
+    class Meta:
+        model = RefundRequest
+        fields = [
+            "id",
+            "order",
+            "order_number",
+            "order_status",
+            "order_payment_status",
+            "payment",
+            "customer_name",
+            "customer_email",
+            "customer_phone",
+            "items",
+            "request_type",
+            "requested_amount",
+            "approved_amount",
+            "original_payment_amount",
+            "refundable_balance",
+            "payment_method",
+            "cashfree_order_id",
+            "cashfree_payment_id",
+            "reason",
+            "admin_notes",
+            "status",
+            "reviewed_at",
+            "created_at",
+            "refund_id",
+            "cashfree_refund_id",
+            "refund_status",
+            "refund_processed_at",
+        ]
+
+    def get_customer_name(self, obj):
+        snap = obj.order.shipping_address_snapshot or {}
+        return snap.get("full_name") or obj.order.user.full_name
+
+    def get_customer_phone(self, obj):
+        snap = obj.order.shipping_address_snapshot or {}
+        return snap.get("phone") or obj.order.user.phone or ""
+
+    def get_items(self, obj):
+        return [
+            {
+                "product_name": item.product_name_snapshot,
+                "variant_name": item.variant_name_snapshot,
+                "sku": item.sku_snapshot,
+                "quantity": item.quantity,
+                "line_total": str(item.line_total),
+            }
+            for item in obj.order.items.all()
+        ]
+
+    def get_refundable_balance(self, obj):
+        used = (
+            Refund.objects.filter(
+                payment=obj.payment,
+                status__in=[Refund.Status.INITIATED, Refund.Status.PENDING, Refund.Status.SUCCESS],
+            ).aggregate(total=Sum("amount"))["total"]
+            or Decimal("0.00")
+        )
+        return str(max(Decimal("0.00"), obj.payment.amount - used))
+
+
+class AdminRefundRequestListView(APIView):
+    permission_classes = [require_admin_permission("payments.view")]
+
+    def get(self, request):
+        qs = (
+            RefundRequest.objects.select_related("order__user", "payment", "refund")
+            .prefetch_related("order__items")
+            .order_by("-created_at")
+        )
+        search = str(request.query_params.get("search", "")).strip()
+        status_f = str(request.query_params.get("status", "")).strip()
+        req_type = str(request.query_params.get("request_type", "")).strip()
+        start_date = request.query_params.get("start_date")
+        end_date = request.query_params.get("end_date")
+
+        if search:
+            qs = qs.filter(
+                Q(order__order_number__icontains=search)
+                | Q(order__user__email__icontains=search)
+                | Q(order__user__full_name__icontains=search)
+                | Q(order__user__phone__icontains=search)
+                | Q(payment__cashfree_order_id__icontains=search)
+                | Q(refund__cashfree_refund_id__icontains=search)
+            )
+        if status_f:
+            qs = qs.filter(status=status_f)
+        if req_type:
+            qs = qs.filter(request_type=req_type)
+        if start_date:
+            qs = qs.filter(created_at__date__gte=start_date)
+        if end_date:
+            qs = qs.filter(created_at__date__lte=end_date)
+
+        # Summary reports across date range
+        refund_qs = Refund.objects.all()
+        order_qs = Order.objects.all()
+        if start_date:
+            refund_qs = refund_qs.filter(created_at__date__gte=start_date)
+            order_qs = order_qs.filter(created_at__date__gte=start_date)
+        if end_date:
+            refund_qs = refund_qs.filter(created_at__date__lte=end_date)
+            order_qs = order_qs.filter(created_at__date__lte=end_date)
+
+        succ_agg = refund_qs.filter(status=Refund.Status.SUCCESS).aggregate(
+            total=Sum("amount")
+        )
+        summary = {
+            "successful_refunds_count": refund_qs.filter(status=Refund.Status.SUCCESS).count(),
+            "total_refunded_amount": str(succ_agg["total"] or Decimal("0.00")),
+            "pending_refunds_count": refund_qs.filter(
+                status__in=[Refund.Status.INITIATED, Refund.Status.PENDING]
+            ).count(),
+            "failed_refunds_count": refund_qs.filter(status=Refund.Status.FAILED).count(),
+            "pending_approval_count": RefundRequest.objects.filter(
+                status=RefundRequest.Status.PENDING_APPROVAL
+            ).count(),
+            "cancelled_orders_count": order_qs.filter(status=Order.OrderStatus.CANCELLED).count(),
+            "returned_orders_count": order_qs.filter(
+                status__in=[
+                    Order.OrderStatus.RETURN_REQUESTED,
+                    Order.OrderStatus.RETURN_APPROVED,
+                    Order.OrderStatus.RETURNED,
+                    Order.OrderStatus.REFUNDED,
+                ]
+            ).count(),
+        }
+
+        return Response(
+            {
+                "summary": summary,
+                "results": RefundRequestSerializer(qs, many=True).data,
+            }
+        )
+
+
+class AdminRefundRequestActionView(APIView):
+    permission_classes = [require_admin_permission("payments.refund")]
+
+    def post(self, request, pk):
+        rr = get_object_or_404(
+            RefundRequest.objects.select_related("order__user", "payment", "refund"), pk=pk
+        )
+        action = str(request.data.get("action", "")).strip().lower()
+        admin_notes = str(request.data.get("admin_notes", "")).strip()
+        actor_name = getattr(request.user, "full_name", "") or getattr(request.user, "email", "Admin")
+
+        if action not in ("approve", "reject", "process"):
+            return Response(
+                {"detail": "action must be 'approve', 'reject', or 'process'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if action == "approve":
+            if rr.status not in (
+                RefundRequest.Status.PENDING_APPROVAL,
+                RefundRequest.Status.FAILED,
+            ):
+                return Response(
+                    {"detail": f"Cannot approve request in status '{rr.status}'."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            raw_amt = request.data.get("approved_amount")
+            approved_amt = Decimal(str(raw_amt)) if raw_amt is not None else rr.requested_amount
+            if approved_amt <= Decimal("0.00") or approved_amt > rr.payment.amount:
+                return Response(
+                    {"detail": "Invalid approved amount."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            rr.approved_amount = approved_amt
+            rr.admin_notes = admin_notes or rr.admin_notes
+            rr.status = RefundRequest.Status.APPROVED
+            rr.reviewed_by = request.user
+            rr.reviewed_at = timezone.now()
+            rr.save()
+
+            if (
+                rr.request_type == RefundRequest.RequestType.RETURN_REQUEST
+                and rr.order.status == Order.OrderStatus.RETURN_REQUESTED
+            ):
+                transition_order_status(
+                    order=rr.order,
+                    new_status=Order.OrderStatus.RETURN_APPROVED,
+                    actor=request.user,
+                    updated_by_label=f"Admin ({actor_name})",
+                    notes=admin_notes or "Return & refund request approved",
+                    request=request,
+                )
+            log_audit_event(
+                actor=request.user,
+                action="refund_request.approved",
+                target_model="RefundRequest",
+                target_id=str(rr.id),
+                changes={"approved_amount": str(approved_amt), "notes": admin_notes},
+                request=request,
+            )
+            return Response(RefundRequestSerializer(rr).data)
+
+        if action == "reject":
+            if rr.status not in (
+                RefundRequest.Status.PENDING_APPROVAL,
+                RefundRequest.Status.APPROVED,
+            ):
+                return Response(
+                    {"detail": f"Cannot reject request in status '{rr.status}'."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            rr.admin_notes = admin_notes or "Rejected by admin"
+            rr.status = RefundRequest.Status.REJECTED
+            rr.reviewed_by = request.user
+            rr.reviewed_at = timezone.now()
+            rr.save()
+
+            if (
+                rr.request_type == RefundRequest.RequestType.RETURN_REQUEST
+                and rr.order.status == Order.OrderStatus.RETURN_REQUESTED
+            ):
+                transition_order_status(
+                    order=rr.order,
+                    new_status=Order.OrderStatus.DELIVERED,
+                    actor=request.user,
+                    updated_by_label=f"Admin ({actor_name})",
+                    notes=f"Return rejected: {rr.admin_notes}",
+                    request=request,
+                )
+            log_audit_event(
+                actor=request.user,
+                action="refund_request.rejected",
+                target_model="RefundRequest",
+                target_id=str(rr.id),
+                changes={"notes": rr.admin_notes},
+                request=request,
+            )
+            return Response(RefundRequestSerializer(rr).data)
+
+        # action == "process"
+        if rr.status in (RefundRequest.Status.COMPLETED, RefundRequest.Status.PROCESSING):
+            return Response(
+                {"detail": f"Refund is already '{rr.status}'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if rr.status == RefundRequest.Status.REJECTED:
+            return Response(
+                {"detail": "Rejected refund requests cannot be processed."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if (
+            rr.request_type == RefundRequest.RequestType.RETURN_REQUEST
+            and rr.order.status == Order.OrderStatus.RETURN_REQUESTED
+        ):
+            return Response(
+                {"detail": "Approve the return request before processing the refund."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        raw_amt = request.data.get("approved_amount")
+        amount = Decimal(str(raw_amt)) if raw_amt is not None else (rr.approved_amount or rr.requested_amount)
+        if not rr.approved_amount:
+            rr.approved_amount = amount
+            rr.reviewed_by = rr.reviewed_by or request.user
+            rr.reviewed_at = rr.reviewed_at or timezone.now()
+        if admin_notes:
+            rr.admin_notes = admin_notes
+        rr.save()
+
+        try:
+            refund = initiate_refund(
+                payment=rr.payment,
+                amount=amount,
+                reason=rr.reason[:240],
+                actor=request.user,
+            )
+        except CashfreeError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+
+        rr.refund = refund
+        rr.status = (
+            RefundRequest.Status.COMPLETED
+            if refund.status == Refund.Status.SUCCESS
+            else RefundRequest.Status.FAILED
+            if refund.status == Refund.Status.FAILED
+            else RefundRequest.Status.PROCESSING
+        )
+        rr.save(update_fields=["refund", "status", "updated_at"])
+
+        log_audit_event(
+            actor=request.user,
+            action="refund_request.processed",
+            target_model="RefundRequest",
+            target_id=str(rr.id),
+            changes={
+                "cashfree_refund_id": refund.cashfree_refund_id,
+                "amount": str(amount),
+                "refund_status": refund.status,
+            },
+            request=request,
+        )
+        return Response(RefundRequestSerializer(rr).data)
 
 
 class AdminCashfreeSettingsView(APIView):

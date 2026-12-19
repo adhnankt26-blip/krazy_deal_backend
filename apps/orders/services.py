@@ -503,6 +503,15 @@ def cancel_order(
     order.cancellation_reason = reason
     order.save(update_fields=["status", "cancellation_reason", "updated_at"])
 
+    if order.payment_status == Order.PaymentStatus.PAID:
+        from apps.payments.services import create_refund_request_for_order
+
+        create_refund_request_for_order(
+            order=order,
+            request_type="cancellation",
+            reason=reason,
+        )
+
     label = updated_by_label or (
         "Customer" if actor and actor.id == order.user_id else "System"
     )
@@ -533,6 +542,15 @@ def request_order_return(*, order: Order, reason: str, actor) -> Order:
     order.status = Order.OrderStatus.RETURN_REQUESTED
     order.cancellation_reason = reason
     order.save(update_fields=["status", "cancellation_reason", "updated_at"])
+
+    if order.payment_status == Order.PaymentStatus.PAID:
+        from apps.payments.services import create_refund_request_for_order
+
+        create_refund_request_for_order(
+            order=order,
+            request_type="return_request",
+            reason=reason,
+        )
 
     record_order_status_history(
         order=order,

@@ -168,6 +168,74 @@ class Refund(TimeStampedUUIDModel):
         return f"Refund {self.cashfree_refund_id} ({self.amount})"
 
 
+class RefundRequest(TimeStampedUUIDModel):
+    """Customer cancellation/return refund request requiring admin approval before Cashfree payout."""
+
+    class RequestType(models.TextChoices):
+        CANCELLATION = "cancellation", "Cancellation"
+        RETURN_REQUEST = "return_request", "Return"
+
+    class Status(models.TextChoices):
+        PENDING_APPROVAL = "pending_approval", "Pending Approval"
+        APPROVED = "approved", "Approved"
+        REJECTED = "rejected", "Rejected"
+        PROCESSING = "processing", "Processing"
+        COMPLETED = "completed", "Completed"
+        FAILED = "failed", "Failed"
+
+    order = models.ForeignKey(
+        "orders.Order", on_delete=models.PROTECT, related_name="refund_requests"
+    )
+    payment = models.ForeignKey(
+        Payment, on_delete=models.PROTECT, related_name="refund_requests"
+    )
+    refund = models.OneToOneField(
+        Refund,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="refund_request",
+    )
+    request_type = models.CharField(max_length=24, choices=RequestType.choices)
+    requested_amount = models.DecimalField(
+        max_digits=12, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))]
+    )
+    approved_amount = models.DecimalField(
+        max_digits=12, decimal_places=2, null=True, blank=True
+    )
+    reason = models.TextField()
+    admin_notes = models.TextField(blank=True)
+    status = models.CharField(
+        max_length=24,
+        choices=Status.choices,
+        default=Status.PENDING_APPROVAL,
+        db_index=True,
+    )
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reviewed_refund_requests",
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["order", "request_type"],
+                condition=Q(
+                    status__in=["pending_approval", "approved", "processing", "completed"]
+                ),
+                name="uniq_active_refund_req_per_order_type",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.order.order_number} ({self.request_type}: {self.status})"
+
+
 class WebhookEvent(TimeStampedUUIDModel):
     """Idempotent audit log of processed Cashfree webhook events to prevent replay."""
 

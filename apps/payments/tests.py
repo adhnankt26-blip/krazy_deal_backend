@@ -447,3 +447,177 @@ def test_webhook_direct_alias_and_cancelled_status():
 
     with pytest.raises(ValidationError):
         validate_payment_transition(Payment.Status.CANCELLED, Payment.Status.SUCCESS)
+
+
+@pytest.mark.django_db
+@override_settings(CASHFREE_WEBHOOK_SECRET="refund_wh_secret")
+def test_refund_request_lifecycle_pending_webhook_success_return_and_cod():
+    from unittest.mock import patch
+
+    from apps.accounts.models import AdminProfile, Role
+    from apps.orders.services import cancel_order, request_order_return
+    from apps.payments.models import RefundRequest
+
+    admin_user = User.objects.create_user(
+        email="refadmin@krazydeal.in",
+        password="Password!123",
+        full_name="Refund Admin",
+        user_type=User.UserType.ADMIN,
+        is_staff=True,
+    )
+    role = Role.objects.create(
+        name="RefundOps",
+        slug="refund-ops",
+        permissions=["payments.view", "payments.refund", "orders.view", "orders.manage"],
+    )
+    AdminProfile.objects.create(user=admin_user, role=role)
+
+    cust = User.objects.create_user(
+        email="refcust@krazydeal.in", password="Password!123", full_name="Refund Customer"
+    )
+    order = Order.objects.create(
+        order_number="KD-REF-FLOW-1",
+        user=cust,
+        status=Order.OrderStatus.CONFIRMED,
+        payment_method=Order.PaymentMethod.CASHFREE,
+        payment_status=Order.PaymentStatus.PAID,
+        grand_total=Decimal("800.00"),
+    )
+    payment = Payment.objects.create(
+        order=order,
+        customer=cust,
+        cashfree_order_id="cf_ref_flow_1",
+        idempotency_key="idem_ref_flow_1",
+        amount=Decimal("800.00"),
+        status=Payment.Status.SUCCESS,
+        cashfree_payment_id="cf_pay_flow_1",
+    )
+
+    # 1. Customer cancels paid order -> creates RefundRequest(pending_approval), does NOT mark refunded
+    cancel_order(order=order, reason="Ordered wrong size", actor=cust)
+    rr = RefundRequest.objects.get(order=order, request_type="cancellation")
+    assert rr.status == RefundRequest.Status.PENDING_APPROVAL
+    order.refresh_from_db()
+    assert order.payment_status == Order.PaymentStatus.PAID
+
+    admin_client = APIClient()
+    admin_client.force_authenticate(user=admin_user)
+
+    # 2. Admin processes refund -> Cashfree returns PENDING -> Order MUST stay PAID (not REFUNDED yet)
+    with patch("apps.payments.services.CashfreeClient.create_refund") as mock_cr:
+        mock_cr.return_value = {"refund_id": "cf_r_1", "refund_status": "PENDING"}
+        proc_res = admin_client.post(
+            f"/api/v1/admin/payments/refund-requests/{rr.id}/action/",
+            {"action": "process", "admin_notes": "Initiated via Cashfree"},
+            format="json",
+        )
+    assert proc_res.status_code == 200
+    assert proc_res.data["status"] == "processing"
+    order.refresh_from_db()
+    payment.refresh_from_db()
+    assert order.payment_status == Order.PaymentStatus.PAID
+    assert payment.status == Payment.Status.SUCCESS
+
+    # Duplicate process attempt is blocked
+    dup_proc = admin_client.post(
+        f"/api/v1/admin/payments/refund-requests/{rr.id}/action/",
+        {"action": "process"},
+        format="json",
+    )
+    assert dup_proc.status_code == 400
+
+    # 3. Cashfree REFUND_STATUS_WEBHOOK confirms SUCCESS -> Order/Payment/RefundRequest become REFUNDED/completed
+    cf_refund_id = proc_res.data["cashfree_refund_id"]
+    now_ts = str(int(time.time()))
+    wh_body = json.dumps(
+        {
+            "event_id": "evt_ref_succ_1",
+            "type": "REFUND_STATUS_WEBHOOK",
+            "data": {
+                "refund": {
+                    "order_id": payment.cashfree_order_id,
+                    "refund_id": cf_refund_id,
+                    "refund_status": "SUCCESS",
+                }
+            },
+        }
+    ).encode("utf-8")
+    sig = _sign_webhook("refund_wh_secret", now_ts, wh_body)
+    wh_res = APIClient().post(
+        "/api/v1/payments/cashfree/webhook/",
+        data=wh_body,
+        content_type="application/json",
+        HTTP_X_WEBHOOK_TIMESTAMP=now_ts,
+        HTTP_X_WEBHOOK_SIGNATURE=sig,
+    )
+    assert wh_res.status_code == 200
+    assert wh_res.json()["status"] == "processed"
+
+    order.refresh_from_db()
+    payment.refresh_from_db()
+    rr.refresh_from_db()
+    assert order.payment_status == Order.PaymentStatus.REFUNDED
+    assert order.status == Order.OrderStatus.REFUNDED
+    assert payment.status == Payment.Status.REFUNDED
+    assert rr.status == RefundRequest.Status.COMPLETED
+
+    # 4. Return request flow: requires approval before processing; COD cancellation creates no RefundRequest
+    ret_order = Order.objects.create(
+        order_number="KD-RET-FLOW-1",
+        user=cust,
+        status=Order.OrderStatus.DELIVERED,
+        payment_method=Order.PaymentMethod.CASHFREE,
+        payment_status=Order.PaymentStatus.PAID,
+        grand_total=Decimal("600.00"),
+    )
+    Payment.objects.create(
+        order=ret_order,
+        customer=cust,
+        cashfree_order_id="cf_ret_flow_1",
+        idempotency_key="idem_ret_flow_1",
+        amount=Decimal("600.00"),
+        status=Payment.Status.SUCCESS,
+    )
+    request_order_return(order=ret_order, reason="Defective item", actor=cust)
+    ret_rr = RefundRequest.objects.get(order=ret_order, request_type="return_request")
+    assert ret_rr.status == RefundRequest.Status.PENDING_APPROVAL
+
+    # Cannot process return refund before approval
+    assert (
+        admin_client.post(
+            f"/api/v1/admin/payments/refund-requests/{ret_rr.id}/action/",
+            {"action": "process"},
+            format="json",
+        ).status_code
+        == 400
+    )
+
+    # Approve return -> order becomes RETURN_APPROVED
+    assert (
+        admin_client.post(
+            f"/api/v1/admin/payments/refund-requests/{ret_rr.id}/action/",
+            {"action": "approve", "approved_amount": "600.00"},
+            format="json",
+        ).status_code
+        == 200
+    )
+    ret_order.refresh_from_db()
+    assert ret_order.status == Order.OrderStatus.RETURN_APPROVED
+
+    # COD order cancellation creates NO RefundRequest
+    cod_order = Order.objects.create(
+        order_number="KD-COD-NO-REF",
+        user=cust,
+        status=Order.OrderStatus.CONFIRMED,
+        payment_method=Order.PaymentMethod.COD,
+        payment_status=Order.PaymentStatus.PENDING,
+        grand_total=Decimal("400.00"),
+    )
+    cancel_order(order=cod_order, reason="Changed mind", actor=cust)
+    assert RefundRequest.objects.filter(order=cod_order).count() == 0
+
+    # Summary endpoint works
+    list_res = admin_client.get("/api/v1/admin/payments/refund-requests/")
+    assert list_res.status_code == 200
+    assert list_res.data["summary"]["successful_refunds_count"] >= 1
+    assert Decimal(list_res.data["summary"]["total_refunded_amount"]) >= Decimal("800.00")

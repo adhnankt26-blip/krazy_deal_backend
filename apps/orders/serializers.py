@@ -42,6 +42,7 @@ class OrderSerializer(serializers.ModelSerializer):
     shipment_info = serializers.SerializerMethodField()
     payment_info = serializers.SerializerMethodField()
     refunds = serializers.SerializerMethodField()
+    refund_requests = serializers.SerializerMethodField()
 
     class Meta:
         model = Order
@@ -71,6 +72,7 @@ class OrderSerializer(serializers.ModelSerializer):
             "payment_info",
             "status_history",
             "refunds",
+            "refund_requests",
             "items",
             "created_at",
             "updated_at",
@@ -94,6 +96,24 @@ class OrderSerializer(serializers.ModelSerializer):
                 "created_at": r.created_at,
             }
             for r in obj.refunds.all()
+        ]
+
+    def get_refund_requests(self, obj):
+        return [
+            {
+                "id": str(rr.id),
+                "request_type": rr.request_type,
+                "requested_amount": str(rr.requested_amount),
+                "approved_amount": str(rr.approved_amount) if rr.approved_amount is not None else None,
+                "reason": rr.reason,
+                "admin_notes": rr.admin_notes,
+                "status": rr.status,
+                "reviewed_at": rr.reviewed_at,
+                "created_at": rr.created_at,
+                "cashfree_refund_id": rr.refund.cashfree_refund_id if rr.refund else None,
+                "refund_status": rr.refund.status if rr.refund else None,
+            }
+            for rr in obj.refund_requests.all()
         ]
 
     def get_shipment_info(self, obj):

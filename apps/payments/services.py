@@ -11,6 +11,7 @@ from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from apps.accounts.services import log_audit_event
+from apps.core.email import send_email_async
 from apps.inventory.models import StockMovement
 from apps.inventory.services import (
     commit_reserved_stock,
@@ -21,7 +22,7 @@ from apps.notifications.models import Notification
 from apps.orders.models import Order
 from apps.orders.services import record_order_status_history
 from apps.payments.cashfree import CashfreeClient
-from apps.payments.models import Payment, Refund, WebhookEvent
+from apps.payments.models import Payment, Refund, RefundRequest, WebhookEvent
 
 ALLOWED_PAYMENT_TRANSITIONS: dict[str, set[str]] = {
     Payment.Status.CREATED: {
@@ -433,6 +434,164 @@ def retry_cashfree_payment(
     return payment
 
 
+def _notify_refund_event(*, refund: Refund, state: str) -> None:
+    """Create in-app notification and send customer email on refund initiated/completed/failed."""
+    order = refund.order
+    user = order.user
+    if state == "completed":
+        title = "Refund Successful"
+        msg = (
+            f"Your refund of ₹{refund.amount} for Order {order.order_number} "
+            f"(Ref: {refund.cashfree_refund_id}) has been completed."
+        )
+        event_type = "payment.refund_completed"
+    elif state == "failed":
+        title = "Refund Failed"
+        msg = (
+            f"Your refund of ₹{refund.amount} for Order {order.order_number} "
+            f"(Ref: {refund.cashfree_refund_id}) failed. Our team is reviewing it."
+        )
+        event_type = "payment.refund_failed"
+    else:
+        title = "Refund Initiated"
+        msg = (
+            f"A refund of ₹{refund.amount} for Order {order.order_number} "
+            f"(Ref: {refund.cashfree_refund_id}) has been initiated and is processing."
+        )
+        event_type = "payment.refund_initiated"
+
+    Notification.objects.create(
+        user=user,
+        channel=Notification.Channel.IN_APP,
+        event_type=event_type,
+        title=title,
+        message=msg,
+        metadata={
+            "order_number": order.order_number,
+            "refund_id": refund.cashfree_refund_id,
+            "amount": str(refund.amount),
+            "status": refund.status,
+        },
+    )
+    if getattr(user, "email", None):
+        send_email_async(
+            subject=f"CrazyDeal {title} - Order {order.order_number}",
+            message=f"Hi {user.full_name},\n\n{msg}\n\nThank you,\nCrazyDeal",
+            recipient_list=[user.email],
+        )
+
+
+def _apply_refund_outcome(
+    *,
+    refund: Refund,
+    cf_status: str,
+    raw_payload: dict | None = None,
+    actor=None,
+    source_label: str = "System (Cashfree)",
+    is_initial: bool = False,
+) -> Refund:
+    """Apply Cashfree refund status atomically; only mark Order/Payment refunded on SUCCESS."""
+    refund = Refund.objects.select_for_update().select_related("payment", "order").get(pk=refund.pk)
+    prev_status = refund.status
+    upper = str(cf_status or "").upper()
+
+    if upper == "SUCCESS":
+        refund.status = Refund.Status.SUCCESS
+        refund.processed_at = refund.processed_at or timezone.now()
+    elif upper in ("FAILED", "CANCELLED"):
+        refund.status = Refund.Status.FAILED
+    else:
+        refund.status = Refund.Status.PENDING
+
+    if raw_payload is not None:
+        refund.raw_response = raw_payload
+    refund.verified_at = timezone.now()
+    refund.save(
+        update_fields=[
+            "status",
+            "raw_response",
+            "processed_at",
+            "verified_at",
+            "updated_at",
+        ]
+    )
+
+    payment = Payment.objects.select_for_update().get(pk=refund.payment_id)
+    order = Order.objects.select_for_update().get(pk=refund.order_id)
+
+    total_succeeded = (
+        Refund.objects.filter(payment=payment, status=Refund.Status.SUCCESS).aggregate(
+            total=Sum("amount")
+        )["total"]
+        or Decimal("0.00")
+    )
+
+    if refund.status == Refund.Status.SUCCESS:
+        if total_succeeded >= payment.amount:
+            if payment.status != Payment.Status.REFUNDED:
+                validate_payment_transition(payment.status, Payment.Status.REFUNDED)
+                payment.status = Payment.Status.REFUNDED
+            payment.refund_status = "refunded"
+            payment.save(update_fields=["status", "refund_status", "updated_at"])
+
+            if order.payment_status != Order.PaymentStatus.REFUNDED:
+                order.payment_status = Order.PaymentStatus.REFUNDED
+                old_order_status = order.status
+                if order.status in (
+                    Order.OrderStatus.CANCELLED,
+                    Order.OrderStatus.RETURNED,
+                    Order.OrderStatus.RETURN_APPROVED,
+                    Order.OrderStatus.DELIVERED,
+                ):
+                    order.status = Order.OrderStatus.REFUNDED
+                    order.save(update_fields=["payment_status", "status", "updated_at"])
+                    record_order_status_history(
+                        order=order,
+                        previous_status=old_order_status,
+                        new_status=Order.OrderStatus.REFUNDED,
+                        actor=actor,
+                        updated_by_label=source_label,
+                        notes=f"Refund completed ({refund.cashfree_refund_id})",
+                    )
+                else:
+                    order.save(update_fields=["payment_status", "updated_at"])
+        elif total_succeeded > Decimal("0.00"):
+            if payment.status not in (
+                Payment.Status.PARTIALLY_REFUNDED,
+                Payment.Status.REFUNDED,
+            ):
+                validate_payment_transition(payment.status, Payment.Status.PARTIALLY_REFUNDED)
+                payment.status = Payment.Status.PARTIALLY_REFUNDED
+            payment.refund_status = "partially_refunded"
+            payment.save(update_fields=["status", "refund_status", "updated_at"])
+
+        RefundRequest.objects.filter(refund=refund).update(
+            status=RefundRequest.Status.COMPLETED
+        )
+        if prev_status != Refund.Status.SUCCESS or is_initial:
+            _notify_refund_event(refund=refund, state="completed")
+    elif refund.status == Refund.Status.FAILED:
+        if total_succeeded == Decimal("0.00"):
+            payment.refund_status = "failed"
+            payment.save(update_fields=["refund_status", "updated_at"])
+        RefundRequest.objects.filter(refund=refund).update(
+            status=RefundRequest.Status.FAILED
+        )
+        if prev_status != Refund.Status.FAILED or is_initial:
+            _notify_refund_event(refund=refund, state="failed")
+    else:
+        if total_succeeded == Decimal("0.00"):
+            payment.refund_status = "pending"
+            payment.save(update_fields=["refund_status", "updated_at"])
+        RefundRequest.objects.filter(refund=refund).update(
+            status=RefundRequest.Status.PROCESSING
+        )
+        if is_initial:
+            _notify_refund_event(refund=refund, state="initiated")
+
+    return refund
+
+
 @transaction.atomic
 def initiate_refund(
     *,
@@ -478,45 +637,35 @@ def initiate_refund(
     )
 
     cf_status = str(cf_resp.get("refund_status", "PENDING")).upper()
-    refund_status = (
-        Refund.Status.SUCCESS
-        if cf_status == "SUCCESS"
-        else Refund.Status.FAILED
-        if cf_status in ("FAILED", "CANCELLED")
-        else Refund.Status.PENDING
-    )
-
     refund = Refund.objects.create(
         payment=payment,
         order=payment.order,
-        initiated_by=actor,
+        initiated_by=actor if getattr(actor, "is_authenticated", False) else None,
         cashfree_refund_id=refund_id,
         amount=amount,
         reason=reason,
-        status=refund_status,
+        status=Refund.Status.INITIATED,
         raw_response=cf_resp,
-        processed_at=timezone.now() if refund_status == Refund.Status.SUCCESS else None,
         verified_at=timezone.now(),
     )
-
-    if already_refunded + amount >= payment.amount:
-        validate_payment_transition(payment.status, Payment.Status.REFUNDED)
-        payment.status = Payment.Status.REFUNDED
-        payment.refund_status = "refunded"
-        payment.save(update_fields=["status", "refund_status", "updated_at"])
-        payment.order.payment_status = Order.PaymentStatus.REFUNDED
-        payment.order.save(update_fields=["payment_status", "updated_at"])
-    elif refund_status in (Refund.Status.SUCCESS, Refund.Status.PENDING, Refund.Status.INITIATED):
-        validate_payment_transition(payment.status, Payment.Status.PARTIALLY_REFUNDED)
-        payment.status = Payment.Status.PARTIALLY_REFUNDED
-        payment.refund_status = "partially_refunded"
-        payment.save(update_fields=["status", "refund_status", "updated_at"])
-
-    return refund
+    actor_label = (
+        f"Admin ({getattr(actor, 'full_name', '') or getattr(actor, 'email', 'Admin')})"
+        if getattr(actor, "is_authenticated", False)
+        else "System (Cashfree)"
+    )
+    return _apply_refund_outcome(
+        refund=refund,
+        cf_status=cf_status,
+        raw_payload=cf_resp,
+        actor=actor,
+        source_label=actor_label,
+        is_initial=True,
+    )
 
 
+@transaction.atomic
 def sync_refund_status_with_cashfree(
-    *, refund: Refund, client: CashfreeClient | None = None
+    *, refund: Refund, client: CashfreeClient | None = None, actor=None
 ) -> Refund:
     """Verify refund status from Cashfree server API and update PostgreSQL."""
     cf_client = client or CashfreeClient()
@@ -525,17 +674,75 @@ def sync_refund_status_with_cashfree(
         refund_id=refund.cashfree_refund_id,
     )
     cf_status = str(cf_resp.get("refund_status", "")).upper()
-    if cf_status == "SUCCESS":
-        refund.status = Refund.Status.SUCCESS
-        refund.processed_at = refund.processed_at or timezone.now()
-    elif cf_status in ("FAILED", "CANCELLED"):
-        refund.status = Refund.Status.FAILED
-    else:
-        refund.status = Refund.Status.PENDING
-    refund.raw_response = cf_resp
-    refund.verified_at = timezone.now()
-    refund.save(update_fields=["status", "raw_response", "processed_at", "verified_at", "updated_at"])
-    return refund
+    return _apply_refund_outcome(
+        refund=refund,
+        cf_status=cf_status,
+        raw_payload=cf_resp,
+        actor=actor,
+        source_label="System (Cashfree Sync)",
+    )
+
+
+@transaction.atomic
+def create_refund_request_for_order(
+    *,
+    order: Order,
+    request_type: str,
+    reason: str,
+    requested_amount: Decimal | None = None,
+) -> RefundRequest | None:
+    """Create a pending-approval RefundRequest for a paid online order (never for COD)."""
+    is_cod = (
+        order.payment_method == Order.PaymentMethod.COD
+        or "[Payment: Cash on Delivery]" in (order.customer_note or "")
+    )
+    if is_cod or order.payment_status != Order.PaymentStatus.PAID:
+        return None
+
+    payment = (
+        Payment.objects.filter(
+            order=order,
+            status__in=[Payment.Status.SUCCESS, Payment.Status.PARTIALLY_REFUNDED],
+        )
+        .order_by("-created_at")
+        .first()
+    )
+    if not payment:
+        return None
+
+    existing = RefundRequest.objects.filter(
+        order=order,
+        request_type=request_type,
+        status__in=[
+            RefundRequest.Status.PENDING_APPROVAL,
+            RefundRequest.Status.APPROVED,
+            RefundRequest.Status.PROCESSING,
+            RefundRequest.Status.COMPLETED,
+        ],
+    ).first()
+    if existing:
+        return existing
+
+    already_refunded = (
+        Refund.objects.filter(
+            payment=payment,
+            status__in=[Refund.Status.INITIATED, Refund.Status.PENDING, Refund.Status.SUCCESS],
+        ).aggregate(total=Sum("amount"))["total"]
+        or Decimal("0.00")
+    )
+    remaining = max(Decimal("0.00"), payment.amount - already_refunded)
+    if remaining <= Decimal("0.00"):
+        return None
+
+    amt = min(requested_amount, remaining) if requested_amount else remaining
+    return RefundRequest.objects.create(
+        order=order,
+        payment=payment,
+        request_type=request_type,
+        requested_amount=amt,
+        reason=reason,
+        status=RefundRequest.Status.PENDING_APPROVAL,
+    )
 
 
 @transaction.atomic
@@ -563,14 +770,12 @@ def process_cashfree_webhook(*, payload: dict, raw_body: bytes) -> str:
         refund = Refund.objects.filter(cashfree_refund_id=cf_refund_id).first()
         if refund:
             r_status = str(refund_info.get("refund_status", "")).upper()
-            if r_status == "SUCCESS":
-                refund.status = Refund.Status.SUCCESS
-                refund.processed_at = refund.processed_at or timezone.now()
-            elif r_status in ("FAILED", "CANCELLED"):
-                refund.status = Refund.Status.FAILED
-            refund.raw_response = payload
-            refund.verified_at = timezone.now()
-            refund.save()
+            _apply_refund_outcome(
+                refund=refund,
+                cf_status=r_status,
+                raw_payload=payload,
+                source_label="Webhook (Cashfree)",
+            )
         WebhookEvent.objects.create(
             event_id=event_id,
             event_type=event_type or "REFUND_STATUS_WEBHOOK",
