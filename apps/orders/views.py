@@ -1,11 +1,14 @@
 import csv
 import json
 import time
+from datetime import datetime, time as dt_time, timedelta
+from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.db.models import Count, Max, Q
 from django.http import HttpResponse, StreamingHttpResponse
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from django.utils.dateparse import parse_date
 from rest_framework import generics, status
 from rest_framework.permissions import IsAuthenticated
@@ -300,6 +303,74 @@ def verified_admin_orders_queryset(qs=None):
     )
 
 
+IST_TIMEZONE = ZoneInfo("Asia/Kolkata")
+
+
+def _ist_day_bounds(date_str: str):
+    """Return timezone-aware [start, end) datetime bounds for an Asia/Kolkata calendar date."""
+    parsed = parse_date((date_str or "").strip())
+    if not parsed:
+        return None
+    start_dt = datetime.combine(parsed, dt_time.min, tzinfo=IST_TIMEZONE)
+    return start_dt, start_dt + timedelta(days=1)
+
+
+def _apply_admin_order_filters(
+    qs,
+    query_params,
+    *,
+    include_tab_filters: bool = True,
+    include_drf_filters: bool = False,
+):
+    """Apply Asia/Kolkata date-wise and attribute filters consistently across admin order endpoints."""
+    date_param = query_params.get("date")
+    start_date = query_params.get("start_date")
+    end_date = query_params.get("end_date")
+    shipping_status = query_params.get("shipping_status")
+
+    if date_param:
+        bounds = _ist_day_bounds(date_param)
+        if bounds:
+            qs = qs.filter(created_at__gte=bounds[0], created_at__lt=bounds[1])
+    else:
+        if start_date:
+            bounds = _ist_day_bounds(start_date)
+            if bounds:
+                qs = qs.filter(created_at__gte=bounds[0])
+        if end_date:
+            bounds = _ist_day_bounds(end_date)
+            if bounds:
+                qs = qs.filter(created_at__lt=bounds[1])
+
+    if shipping_status == "unassigned":
+        qs = qs.filter(shipment__isnull=True)
+    elif shipping_status:
+        qs = qs.filter(shipment__status=shipping_status)
+
+    if include_tab_filters:
+        status_filter = query_params.get("status")
+        payment_filter = query_params.get("payment_status")
+        if status_filter:
+            qs = qs.filter(status=status_filter)
+        if payment_filter:
+            qs = qs.filter(payment_status=payment_filter)
+
+    if include_drf_filters:
+        payment_method = query_params.get("payment_method")
+        search = (query_params.get("search") or "").strip()
+        if payment_method:
+            qs = qs.filter(payment_method=payment_method)
+        if search:
+            qs = qs.filter(
+                Q(order_number__icontains=search)
+                | Q(user__email__icontains=search)
+                | Q(user__phone__icontains=search)
+                | Q(user__full_name__icontains=search)
+            )
+
+    return qs
+
+
 class AdminOrderListView(generics.ListAPIView):
     serializer_class = OrderSerializer
     permission_classes = [require_admin_permission("orders.view")]
@@ -312,25 +383,24 @@ class AdminOrderListView(generics.ListAPIView):
             .prefetch_related("items", "status_history", "refunds", "payments", "refund_requests__refund")
             .order_by("-created_at")
         )
-        start_date = self.request.query_params.get("start_date")
-        end_date = self.request.query_params.get("end_date")
-        shipping_status = self.request.query_params.get("shipping_status")
-        if start_date:
-            qs = qs.filter(created_at__date__gte=start_date)
-        if end_date:
-            qs = qs.filter(created_at__date__lte=end_date)
-        if shipping_status == "unassigned":
-            qs = qs.filter(shipment__isnull=True)
-        elif shipping_status:
-            qs = qs.filter(shipment__status=shipping_status)
-        return qs
+        return _apply_admin_order_filters(
+            qs,
+            self.request.query_params,
+            include_tab_filters=False,
+            include_drf_filters=False,
+        )
 
 
 class AdminOrderSummaryView(APIView):
     permission_classes = [require_admin_permission("orders.view")]
 
     def get(self, request):
-        base_qs = verified_admin_orders_queryset()
+        base_qs = _apply_admin_order_filters(
+            verified_admin_orders_queryset(),
+            request.query_params,
+            include_tab_filters=False,
+            include_drf_filters=True,
+        )
         counts_qs = base_qs.values("status").annotate(count=Count("id"))
         by_status = {choice: 0 for choice, _ in Order.OrderStatus.choices}
         total = 0
@@ -461,24 +531,23 @@ class AdminOrderExportCSVView(APIView):
     permission_classes = [require_admin_permission("orders.view")]
 
     def get(self, request):
-        qs = verified_admin_orders_queryset(
-            Order.objects.select_related("user", "shipment").order_by("-created_at")
+        qs = _apply_admin_order_filters(
+            verified_admin_orders_queryset(
+                Order.objects.select_related("user", "shipment").order_by("-created_at")
+            ),
+            request.query_params,
+            include_tab_filters=True,
+            include_drf_filters=True,
         )
-        start_date = request.query_params.get("start_date")
-        end_date = request.query_params.get("end_date")
-        status_filter = request.query_params.get("status")
-        payment_filter = request.query_params.get("payment_status")
-        if start_date:
-            qs = qs.filter(created_at__date__gte=start_date)
-        if end_date:
-            qs = qs.filter(created_at__date__lte=end_date)
-        if status_filter:
-            qs = qs.filter(status=status_filter)
-        if payment_filter:
-            qs = qs.filter(payment_status=payment_filter)
 
+        date_label = (request.query_params.get("date") or "").strip()
+        filename = (
+            f"krazydeal_orders_{date_label}.csv"
+            if date_label and parse_date(date_label)
+            else "krazydeal_orders.csv"
+        )
         response = HttpResponse(content_type="text/csv")
-        response["Content-Disposition"] = 'attachment; filename="krazydeal_orders.csv"'
+        response["Content-Disposition"] = f'attachment; filename="{filename}"'
         writer = csv.writer(response)
         writer.writerow([
             "Order Number",
@@ -497,9 +566,10 @@ class AdminOrderExportCSVView(APIView):
         ])
         for o in qs:
             ship = getattr(o, "shipment", None)
+            ist_created = timezone.localtime(o.created_at, IST_TIMEZONE)
             writer.writerow([
                 o.order_number,
-                o.created_at.strftime("%Y-%m-%d %H:%M"),
+                ist_created.strftime("%Y-%m-%d %H:%M"),
                 o.user.full_name,
                 o.user.email,
                 o.status,

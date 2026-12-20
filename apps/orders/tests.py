@@ -737,3 +737,126 @@ def test_cashfree_pending_failed_retry_and_admin_visibility_guards(settings):
     assert cf_inv.data["payment_details"]["payment_type"] == "PREPAID"
     assert cf_inv.data["payment_details"]["payment_gateway"] == "Cashfree"
     assert cf_inv.data["payment_details"]["transaction_id"] == "cf_pay_retry_ok"
+
+
+
+@pytest.mark.django_db
+def test_admin_date_wise_order_filtering_summary_and_export():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    ist = ZoneInfo("Asia/Kolkata")
+    admin = User.objects.create_superuser(
+        email="dateadmin@krazydeal.in", password="Password!123", full_name="Date Admin"
+    )
+    customer = User.objects.create_user(
+        email="datecust@krazydeal.in", password="Password!123", full_name="Date Customer"
+    )
+
+    def make_order(order_number, status, payment_status, payment_method, created_ist):
+        order = Order.objects.create(
+            order_number=order_number,
+            user=customer,
+            status=status,
+            payment_status=payment_status,
+            payment_method=payment_method,
+            grand_total=Decimal("500.00"),
+            subtotal=Decimal("500.00"),
+        )
+        Order.objects.filter(pk=order.pk).update(created_at=created_ist)
+        return order
+
+    # 18 Dec 2026 23:59:59 IST -> must NOT appear for 2026-12-19
+    make_order(
+        "KD-DEC18-LATE",
+        Order.OrderStatus.CONFIRMED,
+        Order.PaymentStatus.PAID,
+        Order.PaymentMethod.CASHFREE,
+        datetime(2026, 12, 18, 23, 59, 59, tzinfo=ist),
+    )
+    # 19 Dec 2026 00:00:00 IST (= 18 Dec 18:30:00 UTC) -> MUST appear for 2026-12-19
+    make_order(
+        "KD-DEC19-START",
+        Order.OrderStatus.CONFIRMED,
+        Order.PaymentStatus.PAID,
+        Order.PaymentMethod.CASHFREE,
+        datetime(2026, 12, 19, 0, 0, 0, tzinfo=ist),
+    )
+    # 19 Dec 2026 14:30:00 IST (COD payment pending, status shipped) -> MUST appear for 2026-12-19
+    make_order(
+        "KD-DEC19-MID",
+        Order.OrderStatus.SHIPPED,
+        Order.PaymentStatus.PENDING,
+        Order.PaymentMethod.COD,
+        datetime(2026, 12, 19, 14, 30, 0, tzinfo=ist),
+    )
+    # 19 Dec 2026 23:59:59 IST -> MUST appear for 2026-12-19
+    make_order(
+        "KD-DEC19-END",
+        Order.OrderStatus.DELIVERED,
+        Order.PaymentStatus.PAID,
+        Order.PaymentMethod.CASHFREE,
+        datetime(2026, 12, 19, 23, 59, 59, tzinfo=ist),
+    )
+    # 20 Dec 2026 00:00:00 IST -> must NOT appear for 2026-12-19
+    make_order(
+        "KD-DEC20-START",
+        Order.OrderStatus.PACKED,
+        Order.PaymentStatus.PAID,
+        Order.PaymentMethod.CASHFREE,
+        datetime(2026, 12, 20, 0, 0, 0, tzinfo=ist),
+    )
+
+    client = APIClient()
+    client.force_authenticate(user=admin)
+
+    # 1. List orders for 2026-12-19
+    list_res = client.get(reverse("admin-order-list"), {"date": "2026-12-19"})
+    assert list_res.status_code == 200
+    assert list_res.data["count"] == 3
+    nums = {o["order_number"] for o in list_res.data["results"]}
+    assert nums == {"KD-DEC19-START", "KD-DEC19-MID", "KD-DEC19-END"}
+
+    # 2. Summary counts for 2026-12-19
+    sum_res = client.get(reverse("admin-order-summary"), {"date": "2026-12-19"})
+    assert sum_res.status_code == 200
+    assert sum_res.data["total"] == 3
+    assert sum_res.data["payment_pending"] == 1
+    assert sum_res.data["by_status"]["confirmed"] == 1
+    assert sum_res.data["by_status"]["shipped"] == 1
+    assert sum_res.data["by_status"]["delivered"] == 1
+    assert sum_res.data["by_status"]["packed"] == 0
+
+    # 3. Combined date + status filter
+    shipped_res = client.get(reverse("admin-order-list"), {"date": "2026-12-19", "status": "shipped"})
+    assert shipped_res.status_code == 200
+    assert shipped_res.data["count"] == 1
+    assert shipped_res.data["results"][0]["order_number"] == "KD-DEC19-MID"
+
+    # 4. Combined date + payment_status filter
+    pending_res = client.get(
+        reverse("admin-order-list"), {"date": "2026-12-19", "payment_status": "pending"}
+    )
+    assert pending_res.status_code == 200
+    assert pending_res.data["count"] == 1
+    assert pending_res.data["results"][0]["order_number"] == "KD-DEC19-MID"
+
+    # 5. CSV export respects date + status and formats IST time
+    csv_res = client.get(
+        reverse("admin-order-export"), {"date": "2026-12-19", "status": "confirmed"}
+    )
+    assert csv_res.status_code == 200
+    csv_body = csv_res.content.decode("utf-8")
+    assert "KD-DEC19-START" in csv_body
+    assert "2026-12-19 00:00" in csv_body
+    assert "KD-DEC19-MID" not in csv_body
+    assert "KD-DEC18-LATE" not in csv_body
+
+    # 6. Future date with no orders
+    empty_res = client.get(reverse("admin-order-list"), {"date": "2027-01-15"})
+    assert empty_res.status_code == 200
+    assert empty_res.data["count"] == 0
+    assert empty_res.data["results"] == []
+    empty_sum = client.get(reverse("admin-order-summary"), {"date": "2027-01-15"})
+    assert empty_sum.status_code == 200
+    assert empty_sum.data["total"] == 0

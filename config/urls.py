@@ -18,6 +18,7 @@ urlpatterns = [
     path("api/v1/categories/", include("apps.categories.urls")),
     path("api/v1/products/", include("apps.products.urls")),
     path("api/v1/cart/", include("apps.cart.urls")),
+    path("api/v1/coupons/", include("apps.coupons.urls")),
     path("api/v1/checkout/", include("apps.orders.checkout_urls")),
     path("api/v1/orders/", include("apps.orders.urls")),
     path("api/v1/payments/", include("apps.payments.urls")),
