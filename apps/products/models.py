@@ -82,10 +82,12 @@ class ProductImage(TimeStampedUUIDModel):
 
 
 class ProductVideo(TimeStampedUUIDModel):
-    """Product videos supporting direct file upload or external video URL."""
+    """Product videos supporting direct file upload (with DB persistence) or external video URL."""
 
     product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name="videos")
     video = models.FileField(upload_to="products/videos/", blank=True, null=True)
+    video_data = models.BinaryField(null=True, blank=True)
+    content_type = models.CharField(max_length=100, blank=True)
     video_url = models.URLField(blank=True)
     title = models.CharField(max_length=160, blank=True)
     sort_order = models.PositiveIntegerField(default=0)

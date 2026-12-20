@@ -1,6 +1,7 @@
 """Root URL configuration for KrazyDeal."""
 from django.conf import settings
 from django.contrib import admin
+from django.http import JsonResponse
 from django.urls import include, path, re_path
 from django.views.static import serve
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
@@ -9,6 +10,11 @@ from apps.core.media_views import serve_media_with_range
 from apps.payments.views import CashfreeWebhookView
 
 urlpatterns = [
+    path(
+        "",
+        lambda request: JsonResponse({"status": "ok", "service": "KrazyDeal API", "docs": "/api/docs/"}),
+        name="api-root",
+    ),
     path("django-admin/", admin.site.urls),
     path("api/payments/cashfree/webhook", CashfreeWebhookView.as_view(), name="cashfree-webhook-alias"),
     path("api/payments/cashfree/webhook/", CashfreeWebhookView.as_view(), name="cashfree-webhook-alias-slash"),

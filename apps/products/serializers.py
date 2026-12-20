@@ -26,10 +26,26 @@ class ProductImageSerializer(serializers.ModelSerializer):
         return resolve_product_image_url(obj, self.context.get("request"))
 
 
+def resolve_product_video_url(vid: ProductVideo, request=None) -> str | None:
+    if vid.video_url:
+        return vid.video_url
+    if vid.video_data:
+        path = f"/api/v1/products/videos/{vid.id}/file/"
+        return request.build_absolute_uri(path) if request else path
+    if vid.video:
+        return request.build_absolute_uri(vid.video.url) if request else vid.video.url
+    return None
+
+
 class ProductVideoSerializer(serializers.ModelSerializer):
+    video = serializers.SerializerMethodField()
+
     class Meta:
         model = ProductVideo
         fields = ["id", "video", "video_url", "title", "sort_order"]
+
+    def get_video(self, obj):
+        return resolve_product_video_url(obj, self.context.get("request"))
 
 
 class ProductVariantSerializer(serializers.ModelSerializer):
@@ -341,3 +357,24 @@ class AdminProductVideoSerializer(serializers.ModelSerializer):
         if video and video.size > 50 * 1024 * 1024:
             raise serializers.ValidationError("Video size must be 50MB or less.")
         return attrs
+
+    def create(self, validated_data):
+        uploaded = validated_data.get("video")
+        if uploaded:
+            validated_data["content_type"] = getattr(uploaded, "content_type", "") or "video/mp4"
+            validated_data["video_data"] = uploaded.read()
+            uploaded.seek(0)
+        return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        uploaded = validated_data.get("video")
+        if uploaded:
+            validated_data["content_type"] = getattr(uploaded, "content_type", "") or "video/mp4"
+            validated_data["video_data"] = uploaded.read()
+            uploaded.seek(0)
+        return super().update(instance, validated_data)
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        data["video"] = resolve_product_video_url(instance, self.context.get("request"))
+        return data

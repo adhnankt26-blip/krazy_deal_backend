@@ -1,5 +1,6 @@
 import difflib
 import json
+import re
 import urllib.request
 
 from django.db.models import Min, Q
@@ -137,6 +138,51 @@ class ProductImageFileView(APIView):
         if not img.image_data:
             return Response(status=status.HTTP_404_NOT_FOUND)
         resp = HttpResponse(bytes(img.image_data), content_type=img.content_type or "image/jpeg")
+        resp["Cache-Control"] = "public, max-age=86400"
+        return resp
+
+
+_VIDEO_RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
+
+
+class ProductVideoFileView(APIView):
+    """Serve persistent product video bytes stored in PostgreSQL with HTTP Range support."""
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request, pk):
+        vid = get_object_or_404(ProductVideo, pk=pk)
+        if not vid.video_data:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+
+        raw = bytes(vid.video_data)
+        total_len = len(raw)
+        content_type = vid.content_type or "video/mp4"
+        range_header = request.META.get("HTTP_RANGE", "").strip()
+
+        if range_header:
+            match = _VIDEO_RANGE_RE.match(range_header)
+            if match:
+                start_str, end_str = match.groups()
+                start = int(start_str) if start_str else 0
+                end = int(end_str) if end_str else total_len - 1
+                if start >= total_len or end < start:
+                    resp = HttpResponse(status=416)
+                    resp["Content-Range"] = f"bytes */{total_len}"
+                    return resp
+                end = min(end, total_len - 1)
+                chunk = raw[start : end + 1]
+                resp = HttpResponse(chunk, status=206, content_type=content_type)
+                resp["Content-Length"] = str(len(chunk))
+                resp["Content-Range"] = f"bytes {start}-{end}/{total_len}"
+                resp["Accept-Ranges"] = "bytes"
+                resp["Cache-Control"] = "public, max-age=86400"
+                return resp
+
+        resp = HttpResponse(raw, content_type=content_type)
+        resp["Content-Length"] = str(total_len)
+        resp["Accept-Ranges"] = "bytes"
         resp["Cache-Control"] = "public, max-age=86400"
         return resp
 
